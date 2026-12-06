@@ -15,6 +15,8 @@ see LICENSE file.
 #include <string>
 #include <functional>
 #include <vector>
+#include <type_traits>
+#include <cstddef>
 
 #include "libtorrent/config.hpp"
 #include "libtorrent/fwd.hpp"
@@ -132,8 +134,9 @@ namespace libtorrent::aux {
 	// flushed, immutable data, so nothing races a buffered write. DiskJob
 	// only needs a `storage` member comparable via get().
 	// precondition: the job mutex must be held when this is called
-	template <typename DiskJob>
-	void collect_read_batch(DiskJob* first, disk_io_thread_pool& pool, jobqueue_t& batch)
+	template <typename DiskJob, typename Predicate = std::nullptr_t>
+	void collect_read_batch(DiskJob* first, disk_io_thread_pool& pool, jobqueue_t& batch,
+		Predicate eligible = nullptr)
 	{
 		auto const& fa = std::get<job::read>(first->action);
 		auto const storage = first->storage.get();
@@ -153,6 +156,8 @@ namespace libtorrent::aux {
 				return false;
 			if (a.offset != end_offset)
 				return false;
+			if constexpr (!std::is_same_v<Predicate, std::nullptr_t>)
+				if (!eligible(*pj)) return false;
 			end_offset += std::int32_t(a.buffer_size);
 			return true;
 		});

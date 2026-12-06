@@ -26,6 +26,7 @@ struct TORRENT_EXTRA_EXPORT back_pressure
 {
 	back_pressure(io_context& ios) : m_ios(ios) {}
 	void set_max_size(int max_size);
+	int low_watermark() const { return m_low_watermark; }
 	std::optional<int> should_flush(int const level) const;
 	bool has_back_pressure(int level, std::shared_ptr<disk_observer> o);
 	void check_buffer_level(int level);

@@ -604,7 +604,7 @@ struct TORRENT_EXTRA_EXPORT disk_cache
 	// insert() call failed, so it will never be retried.
 	void cancel_pending_write(disk_job* j);
 
-	void set_max_size(int max_size);
+	int set_max_size(int max_size);
 
 	enum hash_result: std::uint8_t
 	{
@@ -677,7 +677,7 @@ struct TORRENT_EXTRA_EXPORT disk_cache
 	std::tuple<std::int64_t, std::int64_t> stats() const;
 
 
-	std::optional<int> flush_request() const;
+	std::optional<int> flush_request(bool urgent = false) const;
 
 #if TORRENT_USE_INVARIANT_CHECKS
 	void check_invariant() const;

@@ -382,15 +382,17 @@ void disk_cache::cancel_pending_write(disk_job* j)
 	m_back_pressure.check_buffer_level(buffer_level());
 }
 
-void disk_cache::set_max_size(int const max_size)
+int disk_cache::set_max_size(int const max_size)
 {
 	std::unique_lock<std::mutex> l(m_mutex);
 	m_back_pressure.set_max_size(max_size);
+	return m_back_pressure.low_watermark();
 }
 
-std::optional<int> disk_cache::flush_request() const
+std::optional<int> disk_cache::flush_request(bool const urgent) const
 {
 	std::unique_lock<std::mutex> l(m_mutex);
+	if (urgent) return m_back_pressure.low_watermark();
 	return m_back_pressure.should_flush(buffer_level());
 }
 

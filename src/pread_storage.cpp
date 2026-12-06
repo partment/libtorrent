@@ -10,6 +10,7 @@ see LICENSE file.
 #include "libtorrent/config.hpp"
 #include "libtorrent/error_code.hpp"
 #include "libtorrent/aux_/storage_utils.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/hasher.hpp"
 
 #include <ctime>
@@ -72,6 +73,16 @@ pread_storage::pread_storage(
 	filenames pread_storage::names() const
 	{
 		return {m_files, m_renamed_files};
+	}
+
+	disk_device_layout pread_storage::disk_devices(std::optional<file_index_t> const only_file) const
+	{
+		auto const partfile_dir = combine_path(m_save_path, m_part_file_dir);
+		return discover_disk_devices(names(), m_save_path, combine_path(partfile_dir, m_part_file_name),
+			[this](file_index_t const file) {
+				return file < m_file_priority.end_index() && m_file_priority[file] == dont_download
+					&& use_partfile(file);
+			}, only_file);
 	}
 
 	// these forward to the precomputed_block_hashes data structure, adding the

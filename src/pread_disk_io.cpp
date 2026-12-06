@@ -24,6 +24,7 @@ see LICENSE file.
 #include "libtorrent/aux_/platform_util.hpp" // for set_thread_name
 #include "libtorrent/aux_/disk_job_pool.hpp"
 #include "libtorrent/aux_/disk_io_thread_pool.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/aux_/disk_tick_thread.hpp"
 #include "libtorrent/aux_/disk_cache.hpp"
 #include "libtorrent/aux_/ceil_div.hpp"
@@ -234,7 +235,7 @@ private:
 	// flush the cache if it is over its watermark (or schedule a flush). Called
 	// after add_write_to_cache(); separated because a synchronous flush can
 	// complete and free the write job.
-	void schedule_flush();
+	void schedule_flush(bool urgent = false, bool reposted_write = false);
 
 	void perform_job(aux::pread_disk_job* j, jobqueue_t& completed_jobs);
 
@@ -265,6 +266,12 @@ private:
 
 	aux::disk_io_thread_pool& pool_for_job(aux::pread_disk_job* j);
 
+	void refresh_storage_devices(aux::pread_storage const& storage,
+		std::optional<file_index_t> file = {});
+	void refresh_disk_threads();
+	void finish_device_io(aux::disk_device_scheduler::device_set const& drives, bool hash);
+	void flush_pending_writes(std::unique_lock<std::mutex>& l);
+
 	// set to true once we start shutting down. Guarded by m_job_mutex: it's
 	// written, and read by the disk threads, under the mutex. The lock-free
 	// reads (in admit_job(), async_write(), add_fence_job() and the
@@ -280,11 +287,15 @@ private:
 
 	// std::mutex to protect the m_generic_threads and m_hash_threads lists
 	mutable std::mutex m_job_mutex;
+	aux::disk_device_scheduler m_devices{m_job_mutex};
 
 	// when set, it means we're trying to flush the disk cache down to this size
 	// it's a signal to generic disk threads to start flushing. Once flushing
 	// starts, m_flush_target is cleared.
 	std::optional<int> m_flush_target = std::nullopt;
+	bool m_retry_optimistic_flush = false;
+	std::optional<int> m_active_flush_target;
+	int m_active_flushes = 0;
 
 	settings_interface const& m_settings;
 
@@ -397,19 +408,35 @@ storage_holder pread_disk_io::new_torrent(storage_params const& params
 {
 	TORRENT_ASSERT(params.files.is_valid());
 
+	auto storage = std::make_shared<aux::pread_storage>(
+		params, m_file_pool, m_settings.get_bool(settings_pack::disable_hash_checks));
+	storage->set_owner(owner);
+	auto layout = aux::initial_disk_devices(std::string(params.path));
 	// m_fence_flush holds at most one entry per storage (deduped via
 	// pread_storage::in_fence_flush()), so reserving a slot per storage here means
 	// pushing to it never allocates -- it happens on the job-completion path, which
 	// must not throw. m_fence_flush is guarded by m_job_mutex and touched by the
 	// disk threads, so the (possibly reallocating) reserve has to hold the lock.
-	std::lock_guard<std::mutex> l(m_job_mutex);
+	std::unique_lock<std::mutex> l(m_job_mutex);
 	m_fence_flush.reserve(static_cast<std::size_t>(m_torrents.num_slots() + 1));
 
-	auto storage = std::make_shared<aux::pread_storage>(
-		params, m_file_pool, m_settings.get_bool(settings_pack::disable_hash_checks));
-	storage->set_owner(owner);
-	storage_index_t const idx = m_torrents.add(std::move(storage));
-	return {idx, *this};
+	storage_index_t const idx = m_torrents.add(storage);
+	auto rollback = aux::scope_end([&] {
+		m_devices.remove_storage(idx);
+		m_torrents.remove(idx);
+	});
+	m_devices.set_storage(idx, params.files, std::move(layout));
+	refresh_disk_threads();
+	rollback.disarm();
+	l.unlock();
+	storage_holder holder{idx, *this};
+	if (!params.has_initial_check && m_generic_threads.max_threads() > 0)
+	{
+		add_fence_job(m_job_pool.allocate_job<aux::job::check_fastresume>({},
+			std::move(storage), std::function<void(status_t, storage_error const&)>{},
+			nullptr, nullptr, false));
+	}
+	return holder;
 }
 
 void pread_disk_io::remove_torrent(storage_index_t const idx)
@@ -421,7 +448,15 @@ void pread_disk_io::remove_torrent(storage_index_t const idx)
 	m_cache.remove_storage(idx, aborted);
 	TORRENT_ASSERT(aborted.empty());
 	m_completed_jobs.abort_jobs(m_ios, std::move(aborted));
+	std::unique_lock<std::mutex> l(m_job_mutex);
+	auto const storage = m_torrents[idx];
 	m_torrents.remove(idx);
+	m_devices.remove_storage(idx);
+	refresh_disk_threads();
+	m_generic_threads.interrupt();
+	m_hash_threads.notify_all();
+	// Storage destruction may flush part-file metadata.
+	l.unlock();
 }
 
 #if TORRENT_USE_ASSERTS
@@ -494,17 +529,45 @@ void pread_disk_io::abort(bool const wait)
 
 void pread_disk_io::settings_updated()
 {
-	m_cache.set_max_size(m_settings.get_int(settings_pack::max_queued_disk_bytes) / default_block_size);
+	int const cache_blocks = m_settings.get_int(settings_pack::max_queued_disk_bytes) / default_block_size;
+	int const low_watermark = m_cache.set_max_size(cache_blocks);
 	m_file_pool.resize(m_settings.get_int(settings_pack::file_pool_size));
 
-	int const num_threads = m_settings.get_int(settings_pack::aio_threads);
 	int const num_hash_threads = m_settings.get_int(settings_pack::hashing_threads);
-	DLOG("set max threads(%d, %d)\n", num_threads, num_hash_threads);
+	DLOG("set max threads(%d, %d)\n", m_settings.get_int(settings_pack::aio_threads), num_hash_threads);
 
-	m_generic_threads.set_max_threads(num_threads);
+	std::lock_guard<std::mutex> l(m_job_mutex);
+	m_devices.set_cache_blocks(cache_blocks, low_watermark);
+	refresh_disk_threads();
 	m_hash_threads.set_max_threads(num_hash_threads);
 }
 
+void pread_disk_io::refresh_storage_devices(aux::pread_storage const& storage,
+	std::optional<file_index_t> const file)
+{
+	auto layout = storage.disk_devices(file);
+	std::lock_guard<std::mutex> l(m_job_mutex);
+	if (m_torrents[storage.storage_index()].get() != &storage) return;
+	if (file) m_devices.set_file(storage.storage_index(), *file, std::move(layout));
+	else m_devices.set_storage(storage.storage_index(), storage.files(), std::move(layout));
+	refresh_disk_threads();
+}
+
+void pread_disk_io::refresh_disk_threads()
+{
+	int const configured = m_settings.get_int(settings_pack::aio_threads);
+	m_generic_threads.set_max_threads(m_devices.thread_limit(configured));
+}
+
+void pread_disk_io::finish_device_io(aux::disk_device_scheduler::device_set const& drives, bool const hash)
+{
+	m_devices.finish(drives, hash);
+	if (m_devices.drives() <= 1 || drives.empty()) return;
+
+	if (m_flush_target || m_retry_optimistic_flush || !m_fence_flush.empty()) m_generic_threads.interrupt();
+	else m_generic_threads.notify_one();
+	m_hash_threads.notify_one();
+}
 void pread_disk_io::perform_job(aux::pread_disk_job* j, jobqueue_t& completed_jobs)
 {
 	TORRENT_ASSERT(j->next == nullptr);
@@ -864,7 +927,15 @@ bool pread_disk_io::async_write(storage_index_t const storage, peer_request cons
 	// is_blocked() returns, a disk thread may immediately lower the fence and
 	// repost this job, so accounting afterwards would race that transfer.
 	auto free_job = aux::scope_end([&] { m_job_pool.free_job(j); });
-	bool const exceeded = m_cache.account_pending_write(j, std::move(o));
+	bool const exceeded = m_cache.account_pending_write(j, o);
+	auto cancel_write = aux::scope_end([&] { m_cache.cancel_pending_write(j); });
+	bool back_pressure;
+	{
+		std::lock_guard<std::mutex> l(m_job_mutex);
+		back_pressure = m_devices.account_write(storage, r, o,
+			std::get<aux::job::write>(j->action).handler, exceeded);
+	}
+	cancel_write.disarm();
 	free_job.disarm();
 
 	// a write counts as an outstanding job on the storage (like a read or hash),
@@ -881,14 +952,14 @@ bool pread_disk_io::async_write(storage_index_t const storage, peer_request cons
 	// finished and its hash isn't requested before the block has been inserted.
 	if (j->storage->is_blocked(j, m_stats_counters))
 	{
-		schedule_flush();
-		return exceeded;
+		schedule_flush(back_pressure && !exceeded);
+		return back_pressure;
 	}
 
 	// is_blocked() marked j in_progress and counted it as outstanding.
 	add_write_to_cache(j);
-	schedule_flush();
-	return exceeded;
+	schedule_flush(back_pressure && !exceeded);
+	return back_pressure;
 }
 
 aux::insert_result_flags pread_disk_io::insert_write(aux::pread_disk_job* j)
@@ -978,38 +1049,23 @@ void pread_disk_io::add_write_to_cache(aux::pread_disk_job* j)
 // over its watermark. Kept separate from add_write_to_cache() so do_job(write)
 // can run it only after the write job's fence accounting is settled -- a
 // synchronous flush here can complete (and free) the write job.
-void pread_disk_io::schedule_flush()
+void pread_disk_io::schedule_flush(bool const urgent, bool const reposted_write)
 {
 	std::unique_lock<std::mutex> l(m_job_mutex);
 	if (!m_flush_target)
 	{
-		// if the disk buffer wants to free up blocks, notify the thread
-		// pool that we may need to flush blocks
-		auto req = m_cache.flush_request();
+		auto const req = m_cache.flush_request(urgent || (reposted_write && m_devices.has_write_pressure()));
 		if (req)
 		{
-			m_flush_target = int(*req);
+			m_flush_target = *req;
 			DLOG("async_write: set flush_target: %d\n", *m_flush_target);
-			// wake up a thread
-			m_generic_threads.interrupt();
+			m_generic_threads.interrupt(std::max(1, m_devices.drives()));
 		}
 	}
 
 	// if no threads exist to process the interrupt, flush synchronously
 	if (m_generic_threads.max_threads() == 0)
-	{
-		// also flush any completed (force-flush) pieces
-		if (m_flush_target)
-		{
-			int const target = *std::exchange(m_flush_target, std::nullopt);
-			DLOG("try_flush_cache(%d)\n", target);
-			try_flush_cache(target, false, l);
-		}
-		else
-		{
-			try_flush_cache(0, true, l);
-		}
-	}
+		flush_pending_writes(l);
 }
 
 void pread_disk_io::async_hash(storage_index_t const storage
@@ -1571,6 +1627,7 @@ status_t pread_disk_io::do_job(aux::job::move_storage& a, aux::pread_disk_job* j
 
 	// if files have to be closed, that's the storage's responsibility
 	auto const [ret, p] = j->storage->move_storage(std::move(a.path), a.move_flags, j->error);
+	refresh_storage_devices(*j->storage);
 
 	a.path = std::move(p);
 	return ret;
@@ -1603,6 +1660,11 @@ status_t pread_disk_io::do_job(aux::job::check_fastresume& a, aux::pread_disk_jo
 {
 	// if this assert fails, something's wrong with the fence logic
 	TORRENT_ASSERT(j->storage->num_outstanding_jobs() == 1);
+	if (!a.verify_files)
+	{
+		refresh_storage_devices(*j->storage);
+		return {};
+	}
 	flush_storage(j->storage);
 
 	// the check that follows must hash what is on disk now. Pieces left in
@@ -1641,6 +1703,7 @@ status_t pread_disk_io::do_job(aux::job::check_fastresume& a, aux::pread_disk_jo
 	// order to set up the links (if present)
 	bool const verify_success = j->storage->verify_resume_data(*rd
 		, links ? *links : aux::vector<std::string, file_index_t>(), j->error);
+	refresh_storage_devices(*j->storage);
 
 	// j->error may have been set at this point, by verify_resume_data()
 	// it's important to not have it cleared out subsequent calls, as long
@@ -1673,6 +1736,7 @@ status_t pread_disk_io::do_job(aux::job::rename_file& a, aux::pread_disk_job* j)
 
 	// if files need to be closed, that's the storage's responsibility
 	j->storage->rename_file(a.file_index, a.name, j->error);
+	if (!j->error) refresh_storage_devices(*j->storage, a.file_index);
 	return j->error ? disk_status::fatal_disk_error : status_t{};
 }
 
@@ -1722,6 +1786,7 @@ status_t pread_disk_io::do_job(aux::job::file_priority& a, aux::pread_disk_job* 
 	j->storage->set_file_priority(m_settings
 		, a.prio
 		, j->error);
+	refresh_storage_devices(*j->storage);
 	return status_t{};
 }
 
@@ -1911,16 +1976,7 @@ void pread_disk_io::immediate_execute()
 	// a waiting fence, and handle any pending cache flush target
 	std::unique_lock<std::mutex> l(m_job_mutex);
 	flush_fenced_storages(l);
-	if (m_flush_target)
-	{
-		int const target = *std::exchange(m_flush_target, std::nullopt);
-		DLOG("try_flush_cache(%d)\n", target);
-		try_flush_cache(target, false, l);
-	}
-	else
-	{
-		try_flush_cache(0, true, l);
-	}
+	flush_pending_writes(l);
 }
 
 void pread_disk_io::submit_jobs()
@@ -2082,6 +2138,26 @@ void pread_disk_io::clear_piece_jobs(
 	}
 }
 
+void pread_disk_io::flush_pending_writes(std::unique_lock<std::mutex>& l)
+{
+	m_retry_optimistic_flush = false;
+	if (m_flush_target)
+	{
+		m_active_flush_target = std::min(m_active_flush_target.value_or(*m_flush_target), *m_flush_target);
+		m_flush_target.reset();
+	}
+	if (!m_active_flush_target)
+	{
+		try_flush_cache(0, true, l);
+		return;
+	}
+
+	// Other workers can flush eligible devices while this pass is blocked
+	// writing a piece to a different device.
+	++m_active_flushes;
+	try_flush_cache(*m_active_flush_target, false, l);
+	if (--m_active_flushes == 0) m_active_flush_target.reset();
+}
 void pread_disk_io::try_flush_cache(int const target_cache_size
 	, bool const optimistic
 	, std::unique_lock<std::mutex>& l)
@@ -2089,6 +2165,7 @@ void pread_disk_io::try_flush_cache(int const target_cache_size
 	DLOG("flushing, cache target: %d (current size: %d)\n", target_cache_size, m_cache.size());
 	l.unlock();
 	jobqueue_t completed_jobs;
+	std::vector<aux::disk_device_scheduler::device_set> skipped;
 	m_cache.flush_to_disk(
 		[&](bitfield& flushed, span<aux::disk_job* const> blocks) {
 			// complete the pieces flushed so far before writing the next one.
@@ -2097,6 +2174,28 @@ void pread_disk_io::try_flush_cache(int const target_cache_size
 			// nest a pass in this one
 			if (!completed_jobs.empty() && m_generic_threads.max_threads() > 0)
 				add_completed_jobs(std::move(completed_jobs), false);
+			aux::disk_device_scheduler::device_set drives;
+			{
+				std::lock_guard<std::mutex> lock(m_job_mutex);
+				for (auto const* const b : blocks)
+				{
+					if (!b) continue;
+					auto const* const write = static_cast<aux::pread_disk_job const*>(b);
+					aux::disk_device_scheduler::merge_devices(drives,
+						m_devices.devices_for(write->storage->storage_index(), *write));
+				}
+				if (!m_devices.can_start(drives, false, m_generic_threads.max_threads()))
+				{
+					if (std::find(skipped.begin(), skipped.end(), drives) == skipped.end())
+						skipped.push_back(std::move(drives));
+					return 0;
+				}
+				m_devices.start(drives, false);
+			}
+			auto release = aux::scope_end([&] {
+				std::lock_guard<std::mutex> lock(m_job_mutex);
+				finish_device_io(drives, false);
+			});
 			return flush_cache_blocks(flushed, blocks, completed_jobs);
 		},
 		target_cache_size,
@@ -2112,6 +2211,15 @@ void pread_disk_io::try_flush_cache(int const target_cache_size
 	if (!completed_jobs.empty())
 		add_completed_jobs(std::move(completed_jobs));
 	l.lock();
+	// The thread that releases a device permit will wake the flush again.
+	if (!skipped.empty())
+	{
+		if (optimistic) m_retry_optimistic_flush = true;
+		else m_flush_target = std::min(m_flush_target.value_or(target_cache_size), target_cache_size);
+		if (std::any_of(skipped.begin(), skipped.end(), [&](auto const& drives) {
+			return m_devices.can_start(drives, false, m_generic_threads.max_threads());
+		})) m_generic_threads.interrupt();
+	}
 }
 
 void pread_disk_io::flush_storage(std::shared_ptr<aux::pread_storage> const& storage)
@@ -2135,19 +2243,33 @@ void pread_disk_io::flush_storage(std::shared_ptr<aux::pread_storage> const& sto
 void pread_disk_io::flush_fenced_storages(std::unique_lock<std::mutex>& l)
 {
 	TORRENT_ASSERT(l.owns_lock());
-	// drain in place: pop_back keeps the reserved capacity (a swap would hand it
-	// to a fresh local and force the next push to reallocate), so this allocates
-	// nothing -- it is reachable from the no-throw job-completion path. flushing
-	// drains the storage's outstanding writes; once they complete the queued
-	// fence's wait for m_outstanding_jobs == 0 can finish and it runs.
+	// Keep the reserved queue capacity and pin the existing device set.
+	// This can run while completing a job, where selecting a storage must not allocate.
+	using device_set = aux::disk_device_scheduler::device_set;
 	while (!m_fence_flush.empty())
 	{
-		auto const st = std::move(m_fence_flush.back());
-		m_fence_flush.pop_back();
+		std::shared_ptr<device_set const> drives;
+		std::shared_ptr<device_set const> skipped;
+		auto const ready = std::find_if(m_fence_flush.begin(), m_fence_flush.end(), [&](auto const& st) {
+			auto target = m_devices.storage_devices(st->storage_index());
+			if (target && ((skipped && aux::disk_device_scheduler::devices_overlap(*target, *skipped))
+				|| !m_devices.can_start(*target, false, m_generic_threads.max_threads())))
+			{
+				if (!skipped && target->size() > 1) skipped = std::move(target);
+				return false;
+			}
+			drives = std::move(target);
+			return true;
+		});
+		if (ready == m_fence_flush.end()) return;
+		auto const st = std::move(*ready);
+		m_fence_flush.erase(ready);
 		st->set_in_fence_flush(false);
+		if (drives) m_devices.start(*drives, false);
 		l.unlock();
 		flush_storage(st);
 		l.lock();
+		if (drives) finish_device_io(*drives, false);
 	}
 }
 
@@ -2178,19 +2300,26 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 
 			// if we need to flush the cache, let one of the generic threads do
 			// that
-			if (m_flush_target)
-			{
-				int const target_cache_size = *std::exchange(m_flush_target, std::nullopt);
-				DLOG("try_flush_cache(%d)\n", target_cache_size);
-				try_flush_cache(target_cache_size, false, l);
-			}
-			else
-			{
-				try_flush_cache(0, true, l);
-			}
+			flush_pending_writes(l);
 		}
 
-		auto const res = pool.wait_for_job(l);
+		bool const hash = &pool == &m_hash_threads;
+		aux::pread_disk_job* j = nullptr;
+		aux::disk_device_scheduler::device_set drives;
+		auto const res = pool.wait_for_job(l, [&] {
+			aux::disk_device_scheduler::device_set skipped;
+			j = static_cast<aux::pread_disk_job*>(pool.pop_first([&](aux::disk_job* const base) {
+				auto const& candidate = *static_cast<aux::pread_disk_job*>(base);
+				auto target = candidate.storage
+					? m_devices.devices_for(candidate.storage->storage_index(), candidate)
+					: aux::disk_device_scheduler::device_set{};
+				if (!m_devices.can_dispatch(target, hash, m_generic_threads.max_threads(), skipped)) return false;
+				drives = std::move(target);
+				return true;
+			}));
+			if (j != nullptr) m_devices.start(drives, hash);
+			return j != nullptr;
+		});
 
 		// if there are pieces waiting for a hasher kick, process them now
 		if (&pool == &m_hash_threads)
@@ -2219,19 +2348,19 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			bool const submit = !retry.empty();
 			while (!retry.empty())
 			{
-				auto j = static_cast<aux::pread_disk_job*>(retry.pop_front());
-				TORRENT_ASSERT(&pool_for_job(j) == &m_hash_threads);
+				auto retry_job = static_cast<aux::pread_disk_job*>(retry.pop_front());
+				TORRENT_ASSERT(&pool_for_job(retry_job) == &m_hash_threads);
 
 				DLOG("retry_job: %s (outstanding: %d)\n"
-					, print_job(*j).c_str()
-					, j->storage ? j->storage->num_outstanding_jobs() : 0);
+					, print_job(*retry_job).c_str()
+					, retry_job->storage ? retry_job->storage->num_outstanding_jobs() : 0);
 
 				// a job hung on a piece already passed the fence gate in
 				// async_hash() or do_job(hash), so it is counted. Calling
 				// is_blocked() again would double-count it and deadlock any
 				// pending fence.
-				TORRENT_ASSERT(j->flags & aux::disk_job::in_progress);
-				m_hash_threads.push_back(j);
+				TORRENT_ASSERT(retry_job->flags & aux::disk_job::in_progress);
+				m_hash_threads.push_back(retry_job);
 			}
 
 			if (submit) m_hash_threads.submit_jobs();
@@ -2242,8 +2371,7 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			// for interrupt, there's no job to pop; for new_job, the queue may
 			// have raced to empty. In both cases loop back. For exit_thread,
 			// fall through so the thread actually exits.
-			if (res == aux::wait_result::interrupt
-				|| (res == aux::wait_result::new_job && pool.empty()))
+			if (res == aux::wait_result::interrupt)
 				continue;
 		}
 
@@ -2259,7 +2387,7 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			continue;
 		}
 
-		auto* j = static_cast<aux::pread_disk_job*>(pool.pop_front());
+		TORRENT_ASSERT(j != nullptr);
 
 		bool const is_flush_piece = (&pool == &m_hash_threads)
 			&& bool(j->flags & disk_interface::flush_piece);
@@ -2281,7 +2409,9 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			&& !(j->flags & aux::disk_job::aborted) && !pool.empty())
 		{
 			read_batch.push_back(j);
-			aux::collect_read_batch(j, pool, read_batch);
+			aux::collect_read_batch(j, pool, read_batch, [&](aux::pread_disk_job const& next) {
+				return m_devices.devices_for(next.storage->storage_index(), next) == drives;
+			});
 		}
 
 		l.unlock();
@@ -2299,6 +2429,7 @@ void pread_disk_io::thread_fun(aux::disk_io_thread_pool& pool
 			m_generic_threads.interrupt();
 
 		l.lock();
+		finish_device_io(drives, hash);
 	}
 
 	// do cleanup in the last running thread
@@ -2425,6 +2556,7 @@ void pread_disk_io::add_completed_jobs_impl(
 		jobqueue_t to_pool;
 		jobqueue_t cache_hits;
 		bool need_kick;
+		bool reposted_write = false;
 	} ctx{this, {}, {}, false};
 
 	// set when a completed fence re-raised a stacked fence and its storage was
@@ -2436,6 +2568,7 @@ void pread_disk_io::add_completed_jobs_impl(
 		auto* j = static_cast<aux::pread_disk_job*>(job);
 		if (std::holds_alternative<aux::job::write>(j->action))
 		{
+			ctx.reposted_write = true;
 			auto const result = ctx.self->insert_write(j);
 			if ((result & aux::disk_cache::need_hasher_kick)
 				|| (j->storage->v2() && !j->storage->disable_hash_checks()))
@@ -2502,7 +2635,7 @@ void pread_disk_io::add_completed_jobs_impl(
 
 	// every reposted write is in the cache now; flush if over the watermark.
 	if (may_flush)
-		schedule_flush();
+		schedule_flush(false, ctx.reposted_write);
 
 	// complete the reads we served from the cache, the same way the disk threads
 	// would have. This can lower further fences (re-entering via job_complete).
