@@ -18,6 +18,7 @@ see LICENSE file.
 #include "libtorrent/aux_/file_pointer.hpp"
 #include "libtorrent/torrent_status.hpp"
 #include "libtorrent/aux_/storage_utils.hpp" // for read_zeroes, move_storage
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/aux_/readwrite.hpp"
 
 #if defined TORRENT_SIMULATE_SLOW_READ || defined TORRENT_SIMULATE_SLOW_WRITE
@@ -50,6 +51,16 @@ posix_storage::posix_storage(storage_params const& p, bool const disable_hash_ch
 {}
 
 filenames posix_storage::names() const { return {m_files, m_renamed_files}; }
+
+	disk_device_layout posix_storage::disk_devices(std::optional<file_index_t> const only_file) const
+	{
+		auto const partfile_dir = combine_path(m_save_path, m_part_file_dir);
+		return discover_disk_devices(names(), m_save_path, combine_path(partfile_dir, m_part_file_name),
+			[this](file_index_t const file) {
+				return file < m_file_priority.end_index() && m_file_priority[file] == dont_download
+					&& use_partfile(file);
+			}, only_file);
+	}
 
 posix_storage::~posix_storage()
 {
@@ -464,14 +475,15 @@ posix_storage::~posix_storage()
 					return file_pointer{};
 				}
 
-				// now that we've created the directories, try again
-				// and make sure we create the file this time ("r+") opens for
-				// reading and writing, but doesn't create the file. "w+" creates
-				// the file and truncates it
+				// Another torrent can create the same file after our first open
+				// failed. Create it exclusively to avoid truncating its data.
 #ifdef TORRENT_WINDOWS
-				f = ::_wfopen(convert_to_native_path_string(fn).c_str(), L"wb+");
+				auto const native = convert_to_native_path_string(fn);
+				f = ::_wfopen(native.c_str(), L"wb+x");
+				if (f == nullptr && errno == EEXIST) f = ::_wfopen(native.c_str(), mode_str);
 #else
-				f = std::fopen(fn.c_str(), "wb+");
+				f = std::fopen(fn.c_str(), "wb+x");
+				if (f == nullptr && errno == EEXIST) f = std::fopen(fn.c_str(), mode_str);
 #endif
 				if (f == nullptr)
 				{

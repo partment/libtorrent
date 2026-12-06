@@ -21,12 +21,14 @@ see LICENSE file.
 #include "libtorrent/aux_/file_pointer.hpp"
 #include "libtorrent/aux_/posix_part_file.hpp"
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace libtorrent {
 namespace aux {
 
 	struct session_settings;
+	struct disk_device_layout;
 
 	struct TORRENT_EXTRA_EXPORT posix_storage
 	{
@@ -34,6 +36,7 @@ namespace aux {
 		file_storage const& files() const { return m_files; }
 		bool disable_hash_checks() const { return m_disable_hash_checks; }
 		filenames names() const;
+		disk_device_layout disk_devices(std::optional<file_index_t> file = {}) const;
 		~posix_storage();
 
 		int read(settings_interface const& sett

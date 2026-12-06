@@ -1,3 +1,8 @@
+Unreleased
+
+	* schedule disk I/O by physical device and discover file locations on disk workers
+	* run the POSIX disk I/O backend on worker threads when aio_threads is positive
+
 2.1.3 released
 
 	* apply the IP filter to WebRTC peers

@@ -13,6 +13,14 @@ see LICENSE file.
 #include <chrono>
 #include <cstdint>
 #include <cstring> // for std::memcmp
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include "libtorrent/config.hpp"
+#ifdef TORRENT_LINUX
+#include <csignal>
+#include <fcntl.h>
+#endif
 #include <memory>
 #include <string> // for std::to_string
 #include <vector>
@@ -39,6 +47,10 @@ see LICENSE file.
 #include "libtorrent/aux_/file_pool.hpp"
 #include "libtorrent/aux_/storage_utils.hpp"
 #include "libtorrent/aux_/disk_device_scheduler.hpp"
+#include "libtorrent/aux_/path.hpp"
+#ifdef TORRENT_LINUX
+#include "libtorrent/aux_/file_descriptor.hpp"
+#endif
 
 using namespace std::chrono_literals;
 
@@ -329,16 +341,12 @@ static void disk_io_test_suite(lt::disk_io_constructor_type disk_io,
 	bool const stacked_fence = false,
 	lt::settings_pack const& sett = lt::default_settings())
 {
-	// posix_disk_io is single-threaded; disk_threads has no effect, so don't
-	// re-run the same configuration twice.
-	bool const single_threaded = is_single_threaded_disk_io(disk_io);
 	for (disk_test_mode_t flags : {test_mode::v1, test_mode::v2, test_mode::v1 | test_mode::v2})
 	{
 		for (int hasher_threads : {0, 2})
 		{
 			for (int disk_threads : {0, 2})
 			{
-				if (single_threaded && disk_threads != 0) continue;
 				for (int piece_size : {300, 0x8000})
 				{
 					disk_io_test_suite_impl(disk_io,
@@ -1136,6 +1144,281 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_EQUAL(observer->calls, 2);
 	for (std::size_t i = 1; i < writes.size(); ++i) writes[i]({});
 }
+
+namespace {
+
+// An explicit second volume also lets these cases run against physical disks
+// on Windows and macOS. On Linux, tmpfs is normally a separate mount.
+std::string create_second_volume_path(std::string const& first)
+{
+	lt::error_code ec;
+	auto const* volume = std::getenv("LIBTORRENT_TEST_SECOND_VOLUME");
+#ifdef TORRENT_LINUX
+	if (!volume && lt::is_directory("/dev/shm", ec)) volume = "/dev/shm";
+#endif
+	if (!volume || *volume == '\0')
+	{
+		std::printf("skipping cross-device disk I/O test: set LIBTORRENT_TEST_SECOND_VOLUME\n");
+		return {};
+	}
+
+	auto const path = lt::combine_path(volume, lt::filename(first));
+	if (!lt::exists(path, ec))
+	{
+		ec.clear();
+		lt::create_directory(path, ec);
+		if (!ec) return path;
+	}
+	TEST_ERROR("could not create the second-volume test directory");
+	return {};
+}
+
+template <typename Done>
+bool wait_for_io(lt::io_context& ios, Done done)
+{
+	auto const deadline = std::chrono::steady_clock::now() + 5s;
+	while (!done() && std::chrono::steady_clock::now() < deadline)
+	{
+		ios.restart();
+		ios.run_for(5ms);
+	}
+	return done();
+}
+
+} // anonymous namespace
+
+TORRENT_TEST_DISK_IO(disk_io_cross_device)
+{
+	std::string const first = lt::current_working_directory();
+	auto const path = create_second_volume_path(first);
+	if (path.empty()) return;
+	auto const cleanup = lt::aux::scope_end([&] {
+		lt::error_code ec;
+		remove_all(path, ec);
+	});
+
+	int const size = lt::default_block_size;
+	lt::file_storage fs;
+	fs.set_piece_length(size);
+	fs.add_file("torrent/a", size + size / 2);
+	fs.add_file("torrent/b", size + size / 2);
+	fs.set_num_pieces(3);
+	lt::renamed_files names;
+	names.rename_file(fs, lt::file_index_t{1}, lt::combine_path(path, "b"));
+	auto const layout = lt::aux::discover_disk_devices({fs, names}, first, first, [](auto) { return false; });
+	if (layout.devices.size() == 1 && !std::getenv("LIBTORRENT_TEST_SECOND_VOLUME"))
+	{
+		std::printf("skipping cross-device disk I/O test: both paths use the same disk\n");
+		return;
+	}
+	TEST_EQUAL(layout.devices.size(), 2u);
+
+	lt::aux::vector<lt::download_priority_t, lt::file_index_t> const priorities;
+	lt::storage_params const params{fs, names, first, {}, lt::storage_mode_t::storage_mode_sparse,
+		priorities, {}, true, false};
+	int written = 0;
+	int read = 0;
+	bool move_done = false;
+	bool stopped = false;
+	lt::piece_index_t const queued_piece{0};
+	auto const queued_bytes = generate_piece(queued_piece, size);
+
+	lt::io_context ios;
+	lt::counters cnt;
+	lt::settings_pack sett = lt::default_settings();
+	sett.set_int(lt::settings_pack::aio_threads, 1);
+	sett.set_int(lt::settings_pack::hashing_threads, 0);
+	auto disk = disk_io(ios, sett, cnt);
+	lt::storage_holder storage;
+	auto const abort = lt::aux::scope_end([&] {
+		disk->abort(true);
+		ios.restart();
+		ios.poll();
+	});
+	storage = disk->new_torrent(params, {});
+	for (auto const piece : {lt::piece_index_t{1}, lt::piece_index_t{2}})
+	{
+		auto const bytes = generate_piece(piece, size);
+		disk->async_write(storage, {piece, 0, size}, bytes.data(), {}, [&](lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			++written;
+		}, lt::disk_interface::flush_piece);
+	}
+	std::string const moved = lt::combine_path(path, "moved");
+	disk->async_move_storage(storage, moved, lt::move_flags_t::always_replace_files,
+		[&](lt::status_t, std::string const&, lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			move_done = true;
+		});
+	disk->async_write(storage, {queued_piece, 0, size}, queued_bytes.data(), {}, [&](lt::storage_error const& err) {
+		TEST_CHECK(!err);
+		++written;
+	}, lt::disk_interface::flush_piece);
+	disk->submit_jobs();
+	if (!wait_for_io(ios, [&] { return move_done && written == 3; }))
+	{
+		TEST_ERROR("moving the torrent timed out");
+		return;
+	}
+
+	bool renamed = false;
+	disk->async_rename_file(storage, lt::file_index_t{0}, lt::combine_path(first, "renamed-a"),
+		[&](std::string const&, lt::file_index_t, lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			renamed = true;
+		});
+
+	for (auto const piece : fs.piece_range())
+	{
+		disk->async_read(storage, {piece, 0, size}, [&, piece](lt::disk_buffer_holder buf, lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			auto const bytes = generate_piece(piece, size);
+			TEST_CHECK(buf && std::memcmp(buf.data(), bytes.data(), std::size_t(size)) == 0);
+			++read;
+		});
+	}
+	disk->async_stop_torrent(storage, [&] { stopped = true; });
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return renamed && stopped && read == 3; }));
+}
+
+#if defined TORRENT_LINUX && defined F_SETLEASE
+static void test_blocked_device(lt::disk_io_constructor_type const& disk_io, bool const write)
+{
+	std::string const first = lt::current_working_directory();
+	auto const other = create_second_volume_path(first);
+	if (other.empty()) return;
+	auto const cleanup = lt::aux::scope_end([&] {
+		lt::error_code ec;
+		remove_all(other, ec);
+	});
+
+	int const size = lt::default_block_size;
+	lt::file_storage fs;
+	fs.set_piece_length(size);
+	fs.add_file("torrent/blocked", size);
+	fs.add_file("torrent/file", size * 2);
+	fs.set_num_pieces(3);
+	lt::renamed_files names;
+	names.rename_file(fs, lt::file_index_t{1}, lt::combine_path(other, "file"));
+	auto const layout = lt::aux::discover_disk_devices({fs, names}, first, first, [](auto) { return false; });
+	if (layout.devices.size() == 1 && !std::getenv("LIBTORRENT_TEST_SECOND_VOLUME"))
+	{
+		std::printf("skipping cross-device disk I/O test: both paths use the same disk\n");
+		return;
+	}
+	TEST_EQUAL(layout.devices.size(), 2u);
+
+	lt::file_storage seed_files;
+	seed_files.set_piece_length(size);
+	seed_files.add_file("file", size * 2);
+	seed_files.set_num_pieces(2);
+
+	lt::piece_index_t const slow_piece{0};
+	lt::piece_index_t const fast_piece{1};
+	auto const slow_bytes = generate_piece(slow_piece, size);
+	auto const fast_bytes = generate_piece(fast_piece, size);
+	lt::error_code ec;
+	lt::create_directory("torrent", ec);
+	TEST_CHECK(!ec);
+	{
+		std::ofstream slow_file("torrent/blocked", std::ios::binary);
+		slow_file.write(slow_bytes.data(), size);
+		std::ofstream fast_file(lt::combine_path(other, "file"), std::ios::binary);
+		fast_file.write(fast_bytes.data(), size);
+		TEST_CHECK(slow_file.good() && fast_file.good());
+	}
+
+	// A write lease blocks another thread's open() on this file. Release it
+	// before joining the workers, including when a test times out.
+	lt::aux::file_descriptor const lease = ::open("torrent/blocked", O_RDWR | O_CLOEXEC);
+	TEST_CHECK(lease.fd() >= 0);
+	if (lease.fd() < 0) return;
+	auto const previous_signal = std::signal(SIGIO, SIG_IGN);
+	if (previous_signal == SIG_ERR)
+	{
+		TEST_ERROR("could not ignore the lease-break signal");
+		return;
+	}
+	auto const restore_signal = lt::aux::scope_end([&] { std::signal(SIGIO, previous_signal); });
+	if (::fcntl(lease.fd(), F_SETLEASE, F_WRLCK) == -1)
+	{
+		// Some Linux filesystems (for example NFS) do not implement leases.
+		std::printf("skipping blocking I/O test: the filesystem does not allow a write lease\n");
+		return;
+	}
+
+	bool slow_completed = false;
+	bool fast_read = false;
+	bool fast_write = false;
+	bool seed_read = false;
+	bool stopped = false;
+	lt::io_context ios;
+	lt::counters cnt;
+	lt::settings_pack sett = lt::default_settings();
+	sett.set_int(lt::settings_pack::aio_threads, 1);
+	sett.set_int(lt::settings_pack::hashing_threads, 0);
+	sett.set_int(lt::settings_pack::max_queued_disk_bytes, 2 * size);
+	auto disk = disk_io(ios, sett, cnt);
+	lt::aux::vector<lt::download_priority_t, lt::file_index_t> const priorities;
+	lt::storage_params const params{fs, names, first, {}, lt::storage_mode_t::storage_mode_sparse,
+		priorities, {}, true, false};
+	lt::storage_holder storage, seed;
+	auto const abort = lt::aux::scope_end([&] {
+		::fcntl(lease.fd(), F_SETLEASE, F_UNLCK);
+		disk->abort(true);
+		ios.restart();
+		ios.poll();
+	});
+	storage = disk->new_torrent(params, {});
+	seed = add_test_torrent(*disk, seed_files, other.c_str(), true, false);
+
+	if (write)
+	{
+		disk->async_write(storage, {slow_piece, 0, size}, slow_bytes.data(), {}, [&](lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			slow_completed = true;
+		}, lt::disk_interface::flush_piece);
+	}
+	else
+	{
+		disk->async_read(storage, {slow_piece, 0, size}, [&](lt::disk_buffer_holder buf, lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			TEST_CHECK(buf && std::memcmp(buf.data(), slow_bytes.data(), std::size_t(size)) == 0);
+			slow_completed = true;
+		});
+	}
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return cnt[lt::counters::num_running_disk_jobs] > 0; }));
+
+	disk->async_read(storage, {fast_piece, 0, size}, [&](lt::disk_buffer_holder buf, lt::storage_error const& err) {
+		TEST_CHECK(!err);
+		TEST_CHECK(buf && std::memcmp(buf.data(), fast_bytes.data(), std::size_t(size)) == 0);
+		fast_read = true;
+	});
+	disk->async_write(storage, {lt::piece_index_t{2}, 0, size}, fast_bytes.data(), {}, [&](lt::storage_error const& err) {
+		TEST_CHECK(!err);
+		fast_write = true;
+	}, lt::disk_interface::flush_piece);
+	disk->async_read(seed, {lt::piece_index_t{0}, 0, size}, [&](lt::disk_buffer_holder buf, lt::storage_error const& err) {
+		TEST_CHECK(!err);
+		TEST_CHECK(buf && std::memcmp(buf.data(), fast_bytes.data(), std::size_t(size)) == 0);
+		seed_read = true;
+	});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return fast_read && fast_write && seed_read; }));
+	TEST_CHECK(!slow_completed);
+
+	disk->async_stop_torrent(storage, [&] { stopped = true; });
+	disk->submit_jobs();
+	TEST_EQUAL(::fcntl(lease.fd(), F_SETLEASE, F_UNLCK), 0);
+	TEST_CHECK(wait_for_io(ios, [&] { return stopped && slow_completed; }));
+}
+
+TORRENT_TEST_DISK_IO(blocked_device_read) { test_blocked_device(disk_io, false); }
+TORRENT_TEST_DISK_IO(blocked_device_write) { test_blocked_device(disk_io, true); }
+#endif
+
 #if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
 // the default cutoff leaves every file in test_disk_io unmapped, so run the
 // suite again with every file memory mapped.

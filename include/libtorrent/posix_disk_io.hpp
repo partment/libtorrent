@@ -23,7 +23,7 @@ namespace libtorrent {
 
 	// this is a simple posix disk I/O back-end, used for systems that don't
 	// have a 64 bit virtual address space or don't support memory mapped files.
-	// It's implemented using portable C file functions and is single-threaded.
+	// It uses portable C file functions and honors settings_pack::aio_threads.
 	TORRENT_EXPORT std::unique_ptr<disk_interface> posix_disk_io_constructor(
 		io_context& ios, settings_interface const&, counters& cnt);
 }

@@ -1840,8 +1840,10 @@ namespace aux {
 			// completed.
 			predictive_piece_announce,
 
-			// for some aio back-ends, ``aio_threads`` specifies the number of
-			// io-threads to use.
+			// ``aio_threads`` sets the regular disk I/O thread limit. A positive
+			// limit may be raised to the number of devices in use, so I/O on
+			// one device can continue while another is busy. Zero runs regular
+			// disk I/O synchronously.
 			aio_threads,
 
 #if TORRENT_ABI_VERSION == 1

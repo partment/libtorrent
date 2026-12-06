@@ -92,7 +92,7 @@ struct TORRENT_EXPORT session_params
 	// initialized. Built-in options are:
 	//
 	// * ``mmap_disk_io_constructor``. Multi-threaded disk I/O using memory mapped files
-	// * ``posix_disk_io_constructor``. Single-threaded simple portable disk I/O
+	// * ``posix_disk_io_constructor``. Portable stdio disk I/O with worker threads.
 	// * ``disabled_disk_io_constructor``. Throws away all data and reads garbage.
 	//     Useful for testing and benchmarking.
 	// * ``pread_disk_io_constructor`` (experimental). Multi-threaded disk I/O
