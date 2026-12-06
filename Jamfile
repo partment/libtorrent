@@ -160,6 +160,10 @@ rule linking ( properties * )
 	{
 		# for ip_notifier
 		result += <framework>CoreFoundation <framework>SystemConfiguration ;
+		if <target-os>darwin in $(properties)
+		{
+			result += <framework>IOKit ;
+		}
 	}
 
 	if <target-os>iphone in $(properties)

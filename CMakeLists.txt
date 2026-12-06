@@ -690,6 +690,10 @@ if (APPLE)
 	target_link_libraries(torrent-rasterbar PRIVATE "-framework CoreFoundation" "-framework SystemConfiguration")
 endif()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+	target_link_libraries(torrent-rasterbar PRIVATE "-framework IOKit")
+endif()
+
 # check if we need to link with libatomic (not needed on MSVC)
 if (NOT MSVC)
 	# TODO: migrate to CheckSourceCompiles in CMake >= 3.19

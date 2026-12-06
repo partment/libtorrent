@@ -30,7 +30,9 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
+#include <map>
 #include <string>
+#include <vector>
 
 namespace libtorrent {
 namespace aux {
@@ -41,9 +43,18 @@ enum class drive_info
 	ssd_disk,
 	ssd_dax,
 	remote,
+	unknown,
 };
 
 drive_info get_drive_info(std::string const& path);
+
+// Cache the backing disks of each volume during a storage layout scan.
+struct drive_id_cache
+{
+	std::map<std::string, std::vector<std::string>> volumes;
+	std::map<std::string, std::vector<std::string> const*> mount_paths;
+};
+std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id_cache& volume_cache);
 
 }
 }
