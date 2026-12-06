@@ -135,6 +135,26 @@ namespace libtorrent::aux {
 			--m_size;
 			return e;
 		}
+		// Preserve the order of jobs that cannot run yet.
+		template <typename Predicate>
+		T* pop_first(Predicate&& eligible)
+		{
+			T* previous = nullptr;
+			T* current = m_first;
+			while (current != nullptr && !eligible(current))
+			{
+				previous = current;
+				current = current->next;
+			}
+			if (current == nullptr) return nullptr;
+			if (previous == nullptr) return pop_front();
+
+			previous->next = current->next;
+			if (current == m_last) m_last = previous;
+			current->next = nullptr;
+			--m_size;
+			return current;
+		}
 		void push_front(T* e) &
 		{
 			TORRENT_ASSERT(e->next == nullptr);

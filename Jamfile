@@ -837,6 +837,7 @@ SOURCES =
 	disk_buffer_holder
 	disk_buffer_pool
 	disk_cache
+	disk_device_scheduler
 	disk_completed_queue
 	disk_io_thread_pool
 	disk_tick_thread

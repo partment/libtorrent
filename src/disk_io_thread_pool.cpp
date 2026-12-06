@@ -43,7 +43,7 @@ namespace libtorrent::aux {
 		, m_min_idle_threads(0)
 		, m_idle_timer(ios)
 		, m_ioc(ios)
-		, m_interrupt(false)
+		, m_interrupt(0)
 	{}
 
 	disk_io_thread_pool::~disk_io_thread_pool()
@@ -65,15 +65,16 @@ namespace libtorrent::aux {
 	void disk_io_thread_pool::set_max_threads(int const i)
 	{
 		std::lock_guard<std::mutex> l(m_mutex);
-		if (i == m_max_threads) return;
+		if (m_abort || i == m_max_threads) return;
 		m_max_threads = i;
 		if (int(m_threads.size()) > i)
 		{
 			stop_threads(int(m_threads.size()) - i);
 			return;
 		}
+		m_threads_to_exit = 0;
 		// eagerly start one thread so interrupt() always has a thread to wake
-		if (i > 0 && m_threads.empty() && !m_abort)
+		if (i > 0 && m_threads.empty())
 		{
 			m_idle_timer.expires_after(reap_idle_threads_interval);
 			m_idle_timer.async_wait([this](error_code const& ec) { reap_idle_threads(ec); });
@@ -204,49 +205,42 @@ namespace libtorrent::aux {
 		stop_threads(to_stop);
 	}
 
+	void disk_io_thread_pool::interrupt(int const operations)
+	{
+		int count = m_interrupt.load();
+		while (count < operations && !m_interrupt.compare_exchange_weak(count, operations)) {}
+		if (operations > 1)
+		{
+			job_queued(operations);
+			m_job_cond.notify_all();
+		}
+		else
+			m_job_cond.notify_one();
+	}
+
+	bool disk_io_thread_pool::take_interrupt()
+	{
+		int count = m_interrupt.load();
+		while (count > 0 && !m_interrupt.compare_exchange_weak(count, count - 1)) {}
+		return count > 0;
+	}
 	void disk_io_thread_pool::stop_threads(int num_to_stop)
 	{
 		m_threads_to_exit = num_to_stop;
 		m_job_cond.notify_all();
 	}
 
-	wait_result disk_io_thread_pool::wait_for_job(std::unique_lock<std::mutex>& l)
+	wait_result disk_io_thread_pool::wait_for_work(std::unique_lock<std::mutex>& l)
 	{
-		TORRENT_ASSERT(l.owns_lock());
+		if (take_interrupt()) return wait_result::interrupt;
+		// Leave a worker to finish queued jobs even when it cannot take one yet.
+		if (should_exit() && (empty() || num_threads() > 1)
+			&& try_thread_exit(std::this_thread::get_id()))
+			return wait_result::exit_thread;
 
-		// the thread should only go active if it is exiting or there is work to do
-		// if the thread goes active on every wakeup it causes the minimum idle thread
-		// count to be lower than it should be
-		// for performance reasons we also want to avoid going idle and active again
-		// if there is already work to do
-		if (m_queued_jobs.empty())
-		{
-			if (m_interrupt.exchange(false)) return wait_result::interrupt;
-			do
-			{
-				// if the number of wanted threads is decreased,
-				// we may stop this thread
-				// when we're terminating the last thread, make sure
-				// we finish up all queued jobs first
-				if (should_exit()
-					&& (m_queued_jobs.empty()
-						|| num_threads() > 1)
-					// try_thread_exit must be the last condition
-					&& try_thread_exit(std::this_thread::get_id()))
-				{
-					// time to exit this thread.
-					return wait_result::exit_thread;
-				}
-
-				idle i(*this);
-				using namespace std::literals::chrono_literals;
-				m_job_cond.wait_for(l, 1s);
-				if (m_interrupt.exchange(false)) return wait_result::interrupt;
-			} while (m_queued_jobs.empty());
-		}
-
-		return wait_result::new_job;
+		idle i(*this);
+		m_job_cond.wait_for(l, std::chrono::seconds(1));
+		return take_interrupt() ? wait_result::interrupt : wait_result::new_job;
 	}
-
 
 } // namespace libtorrent::aux

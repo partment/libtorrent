@@ -170,6 +170,7 @@ set(libtorrent_aux_include_files
 	disable_warnings_push.hpp
 	disk_buffer_pool.hpp
 	disk_cache.hpp
+	disk_device_scheduler.hpp
 	visit_block_iovecs.hpp
 	disk_completed_queue.hpp
 	mmap_disk_job.hpp
@@ -340,6 +341,7 @@ set(sources
 	disk_buffer_holder.cpp
 	disk_buffer_pool.cpp
 	disk_cache.cpp
+	disk_device_scheduler.cpp
 	disk_completed_queue.cpp
 	disk_io_thread_pool.cpp
 	disk_tick_thread.cpp

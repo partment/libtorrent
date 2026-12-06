@@ -67,8 +67,25 @@ namespace libtorrent::aux {
 			m_job_cond.notify_all();
 		}
 
-		// returns wait_result::exit_thread if the thread should exit
-		wait_result wait_for_job(std::unique_lock<std::mutex>& l);
+		void notify_one() { m_job_cond.notify_one(); }
+
+		wait_result wait_for_job(std::unique_lock<std::mutex>& l)
+		{
+			return wait_for_job(l, [this] { return !empty(); });
+		}
+
+		// The selector may take a job off the queue while the job mutex is held.
+		template <typename TrySelect>
+		wait_result wait_for_job(std::unique_lock<std::mutex>& l, TrySelect try_select)
+		{
+			TORRENT_ASSERT(l.owns_lock());
+			while (!try_select())
+			{
+				auto const result = wait_for_work(l);
+				if (result != wait_result::new_job) return result;
+			}
+			return wait_result::new_job;
+		}
 
 		// thread_idle, thread_active, and job_queued are NOT thread safe
 		// all calls to them must be serialized
@@ -117,6 +134,13 @@ namespace libtorrent::aux {
 		}
 
 		// precondition: the job mutex must be held when this is called
+		template <typename Predicate>
+		aux::disk_job* pop_first(Predicate&& eligible)
+		{
+			return m_queued_jobs.pop_first(std::forward<Predicate>(eligible));
+		}
+
+		// precondition: the job mutex must be held when this is called
 		bool empty() const
 		{
 			return m_queued_jobs.empty();
@@ -157,11 +181,8 @@ namespace libtorrent::aux {
 			job_queued(m_queued_jobs.size());
 		}
 
-		void interrupt()
-		{
-			m_interrupt = true;
-			m_job_cond.notify_one();
-		}
+		// With more than one runnable operation, the caller must hold the job mutex.
+		void interrupt(int operations = 1);
 
 		template<typename Fun>
 		void visit_jobs(Fun f)
@@ -176,6 +197,8 @@ namespace libtorrent::aux {
 		// queue_size is the current size of the job queue
 		// not thread safe
 		void job_queued(int queue_size);
+		bool take_interrupt();
+		wait_result wait_for_work(std::unique_lock<std::mutex>& l);
 
 		void reap_idle_threads(error_code const& ec);
 
@@ -215,7 +238,7 @@ namespace libtorrent::aux {
 
 		// when this is set, one thread is interrupted and wait_for_job() will
 		// return even if the queue is empty (with the interrupt result)
-		std::atomic<bool> m_interrupt;
+		std::atomic<int> m_interrupt;
 	};
 } // namespace libtorrent::aux
 

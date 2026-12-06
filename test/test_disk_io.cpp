@@ -38,6 +38,7 @@ see LICENSE file.
 #include "libtorrent/aux_/pread_storage.hpp"
 #include "libtorrent/aux_/file_pool.hpp"
 #include "libtorrent/aux_/storage_utils.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 
 using namespace std::chrono_literals;
 
@@ -1021,6 +1022,120 @@ TORRENT_TEST_DISK_IO(test_disk_io_clear_during_flush)
 
 TORRENT_TEST_DISK_IO(test_disk_io) { disk_io_test_suite(disk_io, 3); }
 
+TORRENT_TEST(disk_device_scheduler)
+{
+	using scheduler = lt::aux::disk_device_scheduler;
+	int const block_size = lt::default_block_size;
+	lt::file_storage fs;
+	fs.set_piece_length(block_size);
+	fs.add_file("torrent/a", block_size + block_size / 2);
+	fs.add_file("torrent/b", block_size + block_size / 2);
+	fs.set_num_pieces(3);
+	lt::storage_index_t const storage{0};
+	std::mutex mutex;
+	scheduler devices(mutex);
+	devices.set_cache_blocks(8);
+	devices.set_storage(storage, fs, {{{"hdd", true}, {"ssd", false}}, {{0}, {1}}, {0, 1}});
+
+	lt::peer_request const a{lt::piece_index_t{0}, 0, block_size};
+	lt::peer_request const b{lt::piece_index_t{2}, 0, block_size};
+	auto const slow = devices.devices_for(storage, a);
+	auto const fast = devices.devices_for(storage, b);
+	TEST_EQUAL(slow.size(), 1u);
+	TEST_EQUAL(fast.size(), 1u);
+	TEST_CHECK(slow != fast);
+	auto const spanning = devices.devices_for(storage, lt::peer_request{lt::piece_index_t{1}, 0, block_size});
+	TEST_EQUAL(spanning.size(), 2u);
+	TEST_EQUAL(devices.thread_limit(1), 2);
+	TEST_EQUAL(devices.thread_limit(0), 0);
+
+	devices.start(slow, false);
+	TEST_CHECK(!devices.can_start(slow, false, 2));
+	TEST_CHECK(devices.can_start(fast, false, 2));
+	devices.start(slow, true);
+	TEST_CHECK(!devices.can_start(slow, false, 4));
+	TEST_CHECK(devices.can_start(fast, false, 4));
+	// A job waiting for both devices reserves them against later jobs in
+	// this scan. A job on a third device still has a worker available.
+	lt::storage_index_t const other_storage{1};
+	devices.set_storage(other_storage, fs, {{{"unclassified", false}}, {{0}}, {}});
+	auto const other = devices.devices_for(other_storage, a);
+	scheduler::device_set skipped;
+	TEST_CHECK(!devices.can_dispatch(spanning, false, 6, skipped));
+	TEST_CHECK(!devices.can_dispatch(fast, false, 6, skipped));
+	TEST_CHECK(devices.can_dispatch(other, false, 6, skipped));
+	devices.start(other, false);
+	devices.start(other, false);
+	TEST_CHECK(devices.can_start(other, false, 6));
+	devices.finish(other, false);
+	devices.finish(other, false);
+	devices.finish(slow, true);
+	skipped.clear();
+	TEST_CHECK(devices.can_dispatch(spanning, false, 6, skipped));
+	devices.remove_storage(other_storage);
+	devices.finish(slow, false);
+
+	auto const observer = std::make_shared<counting_disk_observer>();
+	std::vector<std::function<void(lt::storage_error const&)>> writes(7);
+	for (int i = 0; i < 6; ++i)
+		TEST_EQUAL(devices.account_write(storage, a, i == 5 ? observer : nullptr, writes[std::size_t(i)], false), i == 5);
+	TEST_CHECK(!devices.account_write(storage, b, {}, writes.back(), false));
+	TEST_EQUAL(slow.front()->write_blocks, 6);
+	TEST_EQUAL(fast.front()->write_blocks, 1);
+	writes.back()({});
+	TEST_EQUAL(observer->calls, 0);
+	for (std::size_t i = 0; i < 3; ++i) writes[i]({});
+	TEST_EQUAL(observer->calls, 1);
+
+	// A fence can move or reroute a file while writes are still queued behind it.
+	devices.set_storage(storage, fs, {{{"ssd", false}}, {{0}}, {0, 0}});
+	TEST_EQUAL(slow.front()->write_blocks, 0);
+	TEST_EQUAL(fast.front()->write_blocks, 3);
+	for (std::size_t i = 3; i < 6; ++i) writes[i]({});
+	TEST_EQUAL(fast.front()->write_blocks, 0);
+	TEST_EQUAL(observer->calls, 1);
+
+	// A single file on a spanned volume must reserve both backing disks.
+	devices.set_storage(storage, fs, {{{"hdd", true}, {"ssd", false}}, {{0, 1}, {1}}, {0, 1}});
+	TEST_CHECK(devices.devices_for(storage, a) == spanning);
+	std::function<void(lt::storage_error const&)> complete;
+	TEST_CHECK(!devices.account_write(storage, a, {}, complete, false, true));
+	TEST_EQUAL(slow.front()->write_blocks, 1);
+	TEST_EQUAL(fast.front()->write_blocks, 1);
+	complete({});
+
+	// Rename one file while a write crossing the file boundary is queued.
+	devices.set_storage(storage, fs, {{{"hdd", true}}, {{0}}, {}});
+	lt::peer_request const straddling{lt::piece_index_t{1}, 0, block_size};
+	complete = {};
+	TEST_CHECK(!devices.account_write(storage, straddling, {}, complete, false));
+	auto const original = devices.storage_devices(storage);
+	devices.set_file(storage, lt::file_index_t{1}, {{{"ssd", false}}, {{0}}, {}});
+	TEST_CHECK(devices.devices_for(storage, a) == slow);
+	TEST_CHECK(devices.devices_for(storage, b) == fast);
+	TEST_EQUAL(slow.front()->write_blocks, 1);
+	TEST_EQUAL(fast.front()->write_blocks, 1);
+	devices.set_file(storage, lt::file_index_t{0}, {{{"ssd", false}}, {{0}}, {}});
+	TEST_EQUAL(devices.drives(), 1);
+	TEST_CHECK(*original == slow);
+	TEST_EQUAL(slow.front()->write_blocks, 0);
+	TEST_EQUAL(fast.front()->write_blocks, 1);
+	complete({});
+	TEST_EQUAL(fast.front()->write_blocks, 0);
+
+	// With pread's low watermark set, the quota must leave enough work to
+	// trigger a flush and release its observer at the low watermark.
+	devices.set_storage(storage, fs, {{{"hdd", true}, {"ssd", false}}, {{0}, {1}}, {0, 1}});
+	devices.set_cache_blocks(8, 6);
+	for (auto& write : writes) write = {};
+	for (std::size_t i = 0; i < writes.size(); ++i)
+		TEST_EQUAL(devices.account_write(storage, a, observer, writes[i], false), i == 6);
+	TEST_CHECK(devices.has_write_pressure());
+	writes.front()({});
+	TEST_CHECK(!devices.has_write_pressure());
+	TEST_EQUAL(observer->calls, 2);
+	for (std::size_t i = 1; i < writes.size(); ++i) writes[i]({});
+}
 #if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE
 // the default cutoff leaves every file in test_disk_io unmapped, so run the
 // suite again with every file memory mapped.
