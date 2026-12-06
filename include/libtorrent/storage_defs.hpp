@@ -140,6 +140,9 @@ namespace libtorrent {
 		// hybrid torrent has both flags set.
 		bool v1;
 		bool v2;
+
+		// The caller will queue an initial async_check_files() job.
+		bool has_initial_check = false;
 	};
 }
 

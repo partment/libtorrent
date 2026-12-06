@@ -211,6 +211,9 @@ namespace job {
 
 		// optional, passed in
 		add_torrent_params const* resume_data;
+
+		// A layout-only fence is used for storages that skip resume verification.
+		bool verify_files = true;
 	};
 
 	struct rename_file

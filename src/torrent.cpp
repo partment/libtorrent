@@ -1939,7 +1939,7 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 	}
 #endif // TORRENT_SSL_PEERS
 
-	void torrent::construct_storage()
+	void torrent::construct_storage(bool const check_files)
 	{
 		// lock in the v2-only mode at storage-construction time so that a later
 		// change to the disable_v1_hashes setting doesn't cause a mismatch
@@ -1958,6 +1958,7 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 			m_torrent_file->v1() && !m_disable_v1_hashes,
 			m_torrent_file->v2()
 		};
+		params.has_initial_check = check_files;
 
 		// latched here rather than in the constructor so it is read at the
 		// same time the backend reads it for the storage. Once it is part of
@@ -2051,7 +2052,9 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 				, m_add_torrent_params->renamed_files);
 		}
 
-		construct_storage();
+		bool const check_files = !m_add_torrent_params
+			|| !(m_add_torrent_params->flags & torrent_flags::no_verify_files);
+		construct_storage(check_files);
 
 #ifndef TORRENT_DISABLE_SHARE_MODE
 		if (m_share_mode && valid_metadata())
@@ -2195,7 +2198,7 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 		m_outstanding_check_files = true;
 #endif
 
-		if (!m_add_torrent_params || !(m_add_torrent_params->flags & torrent_flags::no_verify_files))
+		if (check_files)
 		{
 			m_ses.disk_thread().async_check_files(
 				m_storage, m_add_torrent_params ? m_add_torrent_params.get() : nullptr
@@ -2204,12 +2207,12 @@ aux::vector<download_priority_t, piece_index_t> file_to_piece_prio(
 #ifndef TORRENT_DISABLE_LOGGING
 			debug_log("init, async_check_files");
 #endif
-			m_ses.deferred_submit_jobs();
 		}
 		else
 		{
 			on_resume_data_checked({}, storage_error{});
 		}
+		m_ses.deferred_submit_jobs();
 
 		update_want_peers();
 		update_want_tick();

@@ -39,6 +39,8 @@ see LICENSE file.
 
 namespace libtorrent::aux {
 
+	struct disk_device_layout;
+
 	struct session_settings;
 
 	struct TORRENT_EXTRA_EXPORT mmap_storage
@@ -104,6 +106,7 @@ namespace libtorrent::aux {
 
 		file_storage const& files() const { return m_files; }
 		filenames names() const;
+		disk_device_layout disk_devices(std::optional<file_index_t> file = {}) const;
 
 		// returns whether a tick was already pending
 		bool set_need_tick() { return m_need_tick.exchange(true); }

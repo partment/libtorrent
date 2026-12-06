@@ -1447,7 +1447,7 @@ namespace libtorrent::aux {
 		// on the erased member after the peer_list call
 		torrent_state get_peer_list_state();
 
-		void construct_storage();
+		void construct_storage(bool check_files);
 		void update_list(torrent_list_index_t list, bool in);
 
 		void on_files_deleted(storage_error const& error);
