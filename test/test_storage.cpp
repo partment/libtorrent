@@ -55,6 +55,8 @@ see LICENSE file.
 
 #ifndef TORRENT_WINDOWS
 #include <sys/stat.h>
+#else
+#include "libtorrent/aux_/windows.hpp"
 #endif
 
 using namespace std::placeholders;
@@ -76,6 +78,14 @@ void delete_dirs(std::string path)
 	path = complete(path);
 	error_code ec;
 	remove_all(path, ec);
+#ifdef TORRENT_WINDOWS
+	// Windows can finish deleting files after the last handle closes.
+	if (ec.value() == ERROR_SHARING_VIOLATION)
+	{
+		std::this_thread::sleep_for(lt::milliseconds(400));
+		remove_all(path, ec);
+	}
+#endif
 	if (ec && ec != boost::system::errc::no_such_file_or_directory)
 	{
 		std::printf("remove_all \"%s\": %s\n"
