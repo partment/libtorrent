@@ -1057,6 +1057,16 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_EQUAL(devices.thread_limit(1), 2);
 	TEST_EQUAL(devices.thread_limit(0), 0);
 
+	// Hashing one HDD must leave room for regular I/O and hashes on other disks.
+	devices.start(slow, true);
+	TEST_CHECK(!devices.can_start(slow, true, 16));
+	TEST_CHECK(devices.can_start(slow, false, 16));
+	TEST_CHECK(devices.can_start(fast, true, 16));
+	devices.start(fast, true);
+	TEST_CHECK(devices.can_start(fast, true, 16));
+	devices.finish(fast, true);
+	devices.finish(slow, true);
+
 	devices.start(slow, false);
 	TEST_CHECK(!devices.can_start(slow, false, 2));
 	TEST_CHECK(devices.can_start(fast, false, 2));
@@ -1112,8 +1122,17 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_EQUAL(fast.front()->write_blocks, 1);
 	complete({});
 
-	// Rename one file while a write crossing the file boundary is queued.
+	// A single HDD still serializes hashes without restricting regular I/O.
 	devices.set_storage(storage, fs, {{{"hdd", true}}, {{0}}, {}});
+	devices.start(slow, true);
+	TEST_CHECK(!devices.can_start(slow, true, 16));
+	devices.start(slow, false);
+	TEST_CHECK(devices.can_start(slow, false, 16));
+	devices.finish(slow, true);
+	TEST_CHECK(devices.can_start(slow, true, 16));
+	devices.finish(slow, false);
+
+	// Rename one file while a write crossing the file boundary is queued.
 	lt::peer_request const straddling{lt::piece_index_t{1}, 0, block_size};
 	complete = {};
 	TEST_CHECK(!devices.account_write(storage, straddling, {}, complete, false));

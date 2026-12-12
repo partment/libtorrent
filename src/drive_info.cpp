@@ -226,13 +226,13 @@ drive_info get_drive_info(std::string const& input)
 
 drive_info get_drive_info(std::string const& path)
 {
-	drive_info const def = drive_info::unknown;
+	drive_info result = drive_info::unknown;
 
 	auto const native_path = convert_to_native_path_string(complete(path));
 
 	std::array<wchar_t, 300> volume_path;
 	if (GetVolumePathNameW(native_path.c_str(), volume_path.data(), DWORD(volume_path.size())) == 0)
-		return def;
+		return result;
 
 	int const drive_type = GetDriveTypeW(volume_path.data());
 	if (drive_type == DRIVE_REMOTE)
@@ -257,7 +257,7 @@ drive_info get_drive_info(std::string const& path)
 	std::array<wchar_t, 300> volume_name;
 	if (!GetVolumeNameForVolumeMountPointW(volume_path.data()
 		, volume_name.data(), DWORD(volume_name.size())))
-		return def;
+		return result;
 
 	// strip trailing backslash
 	auto const vol_name_len = ::wcslen(volume_name.data());
@@ -268,7 +268,7 @@ drive_info get_drive_info(std::string const& path)
 		, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr
 		, OPEN_EXISTING, {}, nullptr);
 	if (vol.handle() == INVALID_HANDLE_VALUE)
-		return def;
+		return result;
 
 	struct extents_t
 	{
@@ -279,14 +279,9 @@ drive_info get_drive_info(std::string const& path)
 	DWORD output_len = 0;
 	if (!DeviceIoControl(vol.handle(), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
 		, nullptr, 0, &extents, sizeof(extents), &output_len, nullptr))
-		return def;
+		return result;
 
-	std::optional<bool> seek_penalty;
-	// a volume may span multiple physical disks, since we won't
-	// know which physical disk we will access, make the
-	// conservative assumption that we'll be on the worst one. If
-	// one of the disks has seek-penalty, consider the whole volume
-	// as a spinning disk and we should use a single hasher thread.
+	// A seek penalty on any backing disk applies to the whole volume.
 	for (int i = 0; i < int(extents.NumberOfDiskExtents); ++i)
 	{
 		std::array<wchar_t, 50> device_name{};
@@ -302,27 +297,25 @@ drive_info get_drive_info(std::string const& path)
 #if _WIN32_WINNT >= 0x601
 		STORAGE_PROPERTY_QUERY query{};
 		query.PropertyId = StorageDeviceSeekPenaltyProperty;
-		query.QueryType = PropertyExistsQuery;
-		DEVICE_SEEK_PENALTY_DESCRIPTOR dev_seek{};
-
-		output_len = 0;
 		query.QueryType = PropertyStandardQuery;
-		if (!DeviceIoControl(dev.handle(), IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &dev_seek, sizeof(dev_seek), &output_len, nullptr))
+		DEVICE_SEEK_PENALTY_DESCRIPTOR dev_seek{};
+		if (!DeviceIoControl(dev.handle(), IOCTL_STORAGE_QUERY_PROPERTY
+			, &query, sizeof(query), &dev_seek, sizeof(dev_seek), &output_len, nullptr))
+		{
+			// Some USB enclosures expose a fixed disk but don't implement
+			// the seek penalty query. Use HDD scheduling for that disk.
+			auto const error = GetLastError();
+			if (drive_type == DRIVE_FIXED && extents.NumberOfDiskExtents == 1
+				&& (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED))
+				return drive_info::spinning;
 			continue;
+		}
 
-		if (dev_seek.IncursSeekPenalty)
-		{
-			seek_penalty = true;
-			break;
-		}
-		else if (!seek_penalty)
-		{
-			seek_penalty = false;
-		}
+		if (dev_seek.IncursSeekPenalty) return drive_info::spinning;
+		result = drive_info::ssd_disk;
 #endif
 	}
-	if (seek_penalty) return *seek_penalty ? drive_info::spinning : drive_info::ssd_disk;
-	return def;
+	return result;
 }
 #elif defined __APPLE__ && TARGET_OS_OSX
 

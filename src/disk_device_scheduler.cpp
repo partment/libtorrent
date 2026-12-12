@@ -240,12 +240,15 @@ int disk_device_scheduler::thread_limit(int const configured) const
 bool disk_device_scheduler::can_start(device_set const& drives, bool const hash,
 	int const generic_threads) const
 {
-	if (drives.empty() || m_active_devices <= 1 || generic_threads == 0) return true;
+	bool const multi_disk = m_active_devices > 1 && generic_threads > 0;
+	if (drives.empty() || (!multi_disk && !hash)) return true;
 	for (auto const* const drive : drives)
 	{
-		// A hash check must leave room for a regular read or write on an HDD.
-		int const depth = hdd_queue_depth - int(hash && drive->generic == 0);
-		if (drive->rotational && drive->running >= depth) return false;
+		if (!drive->rotational) continue;
+		// Multiple hash readers cause seeks even with only one disk.
+		// A job spanning disks also occupies the hash slot on secondary disks.
+		if (hash && drive->running > drive->generic) return false;
+		if (multi_disk && drive->running >= hdd_queue_depth) return false;
 	}
 	if (hash) return true;
 
