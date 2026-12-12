@@ -10,6 +10,7 @@ see LICENSE file.
 #ifndef TORRENT_BACK_PRESSURE
 #define TORRENT_BACK_PRESSURE
 
+#include <atomic>
 #include <optional>
 #include <memory>
 #include "libtorrent/aux_/export.hpp"
@@ -27,6 +28,7 @@ struct TORRENT_EXTRA_EXPORT back_pressure
 	back_pressure(io_context& ios) : m_ios(ios) {}
 	void set_max_size(int max_size);
 	int low_watermark() const { return m_low_watermark; }
+	bool limited() const { return m_exceeded_max_size.load(std::memory_order_relaxed); }
 	std::optional<int> should_flush(int const level) const;
 	bool has_back_pressure(int level, std::shared_ptr<disk_observer> o);
 	void check_buffer_level(int level);
@@ -45,7 +47,8 @@ private:
 	// after we exceed the high watermark, we set this to true and start
 	// flushing, we don't stop flushing until we hit the low watermark. Then we
 	// set this to false.
-	bool m_exceeded_max_size = false;
+	// Snapshots read this flag without taking the cache or store-buffer lock.
+	std::atomic<bool> m_exceeded_max_size{false};
 
 	// if we exceed the max number of buffers, we start
 	// adding up callbacks to this queue. Once the number

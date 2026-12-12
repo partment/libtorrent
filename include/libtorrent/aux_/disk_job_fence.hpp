@@ -81,7 +81,7 @@ namespace libtorrent::aux {
 		// caller incremented after releasing the lock (job_complete() can pop the
 		// job and decrement the counter between is_blocked() releasing m_mutex
 		// and the caller's increment, driving the counter negative).
-		bool is_blocked(disk_job*, counters&);
+		bool is_blocked(disk_job*, counters&, std::function<void()> const& on_blocked = {});
 
 		// the number of blocked jobs
 		int num_blocked() const;

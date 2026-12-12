@@ -33,6 +33,7 @@ set(libtorrent_include_files
 	create_torrent.hpp
 	disk_buffer_holder.hpp
 	disk_interface.hpp
+	disk_io_stats.hpp
 	disk_observer.hpp
 	download_priority.hpp
 	entry.hpp

@@ -42,6 +42,7 @@ see LICENSE file.
 */
 
 #include "libtorrent/aux_/posix_part_file.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/aux_/numeric_cast.hpp"
 #include "libtorrent/aux_/io_bytes.hpp"
 #include "libtorrent/aux_/ceil_div.hpp"
@@ -154,7 +155,7 @@ namespace aux {
 	}
 
 	int posix_part_file::write(span<char const> buf, piece_index_t const piece
-		, int const offset, error_code& ec)
+		, int const offset, error_code& ec, file_io_stats const* const stats)
 	{
 		TORRENT_ASSERT(offset >= 0);
 		TORRENT_ASSERT(int(buf.size()) + offset <= m_piece_size);
@@ -172,6 +173,7 @@ namespace aux {
 			return -1;
 		}
 		auto const written = std::fwrite(buf.data(), 1, std::size_t(buf.size()), f.file());
+		if (stats) stats->write(std::int64_t(written));
 		if (written != std::size_t(buf.size()))
 		{
 			ec.assign(errno, generic_category());
@@ -182,7 +184,7 @@ namespace aux {
 
 	int posix_part_file::read(span<char> buf
 		, piece_index_t const piece
-		, int const offset, error_code& ec)
+		, int const offset, error_code& ec, file_io_stats const* const stats)
 	{
 		TORRENT_ASSERT(offset >= 0);
 		TORRENT_ASSERT(int(buf.size()) + offset <= m_piece_size);
@@ -205,6 +207,7 @@ namespace aux {
 			return -1;
 		}
 		auto const read = std::fread(buf.data(), 1, std::size_t(buf.size()), f.file());
+		if (stats) stats->read(std::int64_t(read));
 		if (read != std::size_t(buf.size()))
 		{
 			if (std::ferror(f.file())) ec.assign(errno, generic_category());
@@ -217,24 +220,24 @@ namespace aux {
 	int posix_part_file::hash(hasher& ph
 		, std::ptrdiff_t const len
 		, piece_index_t const piece
-		, int const offset, error_code& ec)
+		, int const offset, error_code& ec, file_io_stats const* const stats)
 	{
-		return do_hash(ph, len, piece, offset, ec);
+		return do_hash(ph, len, piece, offset, ec, stats);
 	}
 
 	int posix_part_file::hash2(hasher256& ph
 		, std::ptrdiff_t const len
 		, piece_index_t const piece
-		, int const offset, error_code& ec)
+		, int const offset, error_code& ec, file_io_stats const* const stats)
 	{
-		return do_hash(ph, len, piece, offset, ec);
+		return do_hash(ph, len, piece, offset, ec, stats);
 	}
 
 	template <typename Hasher>
 	int posix_part_file::do_hash(Hasher& ph
 		, std::ptrdiff_t const len
 		, piece_index_t const piece
-		, int const offset, error_code& ec)
+		, int const offset, error_code& ec, file_io_stats const* const stats)
 	{
 		TORRENT_ASSERT(offset >= 0);
 		TORRENT_ASSERT(len >= 0);
@@ -259,6 +262,7 @@ namespace aux {
 			return -1;
 		}
 		auto const ret = std::fread(buffer.data(), 1, buffer.size(), f.file());
+		if (stats) stats->read(std::int64_t(ret));
 		if (ret != buffer.size())
 		{
 			if (std::ferror(f.file()))
@@ -323,7 +327,7 @@ namespace aux {
 		m_dirty_metadata = true;
 	}
 
-	void posix_part_file::move_partfile(std::string const& path, error_code& ec)
+	void posix_part_file::move_partfile(std::string const& path, error_code& ec, disk_copy_stats* const stats)
 	{
 		flush_metadata_impl(ec);
 		if (ec) return;
@@ -333,7 +337,7 @@ namespace aux {
 			std::string old_path = combine_path(m_path, m_name);
 			std::string new_path = combine_path(path, m_name);
 
-			rename(old_path, new_path, ec);
+			rename_with_progress(old_path, new_path, ec, stats);
 			if (ec == boost::system::errc::no_such_file_or_directory)
 				ec.clear();
 
@@ -341,6 +345,7 @@ namespace aux {
 			{
 				storage_error se;
 				aux::copy_file_buffer buf;
+				buf.stats = stats;
 				aux::copy_file(old_path, new_path, se, buf);
 				ec = se.ec;
 				if (ec) return;
@@ -351,7 +356,7 @@ namespace aux {
 	}
 
 	void posix_part_file::export_file(std::function<void(std::int64_t, span<char>)> f
-		, std::int64_t const offset, std::int64_t size, error_code& ec)
+		, std::int64_t const offset, std::int64_t size, error_code& ec, file_io_stats const* const stats)
 	{
 		// there's nothing stored in the posix_part_file. Nothing to do
 		if (m_piece_map.empty()) return;
@@ -384,6 +389,7 @@ namespace aux {
 					return;
 				}
 				auto bytes_read = std::fread(buf.get(), 1, std::size_t(block_to_copy), file.file());
+				if (stats) stats->read(std::int64_t(bytes_read));
 				if (int(bytes_read) != block_to_copy)
 				{
 					if (std::ferror(file.file()))

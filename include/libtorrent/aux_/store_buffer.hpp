@@ -74,6 +74,8 @@ struct store_buffer
 		m_back_pressure.set_max_size(max_size);
 	}
 
+	bool write_limited() const { return m_back_pressure.limited(); }
+
 	template <typename Fun>
 	bool get(torrent_location const loc, Fun f) const
 	{

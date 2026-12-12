@@ -128,7 +128,8 @@ namespace aux {
 		return 1;
 	}
 
-	bool disk_job_fence::is_blocked(disk_job* j, counters& cnt)
+	bool disk_job_fence::is_blocked(disk_job* j, counters& cnt
+		, std::function<void()> const& on_blocked)
 	{
 		std::lock_guard<std::mutex> l(m_mutex);
 		DLOG(stderr, "[%p] is_blocked: fence: %d num_outstanding: %d\n"
@@ -145,6 +146,7 @@ namespace aux {
 			return false;
 		}
 
+		if (on_blocked) on_blocked();
 		m_blocked_jobs.push_back(j);
 
 #if TORRENT_USE_ASSERTS

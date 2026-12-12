@@ -2382,12 +2382,16 @@ namespace {
 #endif
 
 #if TORRENT_ABI_VERSION == 1
-	session_stats_alert::session_stats_alert(aux::stack_allocator&, struct counters const& cnt)
-		: values(counters_to_array(cnt))
+	session_stats_alert::session_stats_alert(aux::stack_allocator&, struct counters const& cnt
+		, disk_io_stats stats)
+		: disk_io(std::move(stats))
+		, values(counters_to_array(cnt))
 	{}
 #else
-	session_stats_alert::session_stats_alert(aux::stack_allocator& alloc, struct counters const& cnt)
-		: m_alloc(alloc)
+	session_stats_alert::session_stats_alert(aux::stack_allocator& alloc, struct counters const& cnt
+		, disk_io_stats stats)
+		: disk_io(std::move(stats))
+		, m_alloc(alloc)
 		, m_counters_idx(alloc.allocate(sizeof(std::int64_t)
 			* counters::num_counters + sizeof(std::int64_t) - 1))
 	{

@@ -13,6 +13,7 @@ see LICENSE file.
 #define TORRENT_POSIX_STORAGE
 
 #include "libtorrent/config.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/aux_/stat_cache.hpp"
 #include "libtorrent/file_storage.hpp"
 #include "libtorrent/storage_defs.hpp"
@@ -28,7 +29,6 @@ namespace libtorrent {
 namespace aux {
 
 	struct session_settings;
-	struct disk_device_layout;
 
 	struct TORRENT_EXTRA_EXPORT posix_storage
 	{
@@ -37,6 +37,7 @@ namespace aux {
 		bool disable_hash_checks() const { return m_disable_hash_checks; }
 		filenames names() const;
 		disk_device_layout disk_devices(std::optional<file_index_t> file = {}) const;
+		std::shared_ptr<disk_device_scheduler::storage> device_map;
 		~posix_storage();
 
 		int read(settings_interface const& sett

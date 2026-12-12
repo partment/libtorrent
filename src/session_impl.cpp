@@ -5069,7 +5069,8 @@ retry:
 		m_stats_counters.set_value(counters::limiter_down_bytes
 			, m_download_rate.queued_bytes());
 
-		m_alerts.emplace_alert<session_stats_alert>(m_stats_counters);
+		m_alerts.emplace_alert<session_stats_alert>(m_stats_counters
+			, m_disk_thread->get_disk_io_stats());
 	}
 
 	void session_impl::post_dht_stats()

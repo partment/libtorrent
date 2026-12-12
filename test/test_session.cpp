@@ -11,6 +11,9 @@ see LICENSE file.
 
 #include "libtorrent/session.hpp"
 #include "libtorrent/session_params.hpp"
+#include "libtorrent/disk_interface.hpp"
+#include "libtorrent/pread_disk_io.hpp"
+#include <atomic>
 #include <functional>
 #include <thread>
 
@@ -247,6 +250,104 @@ TORRENT_TEST(session_stats)
 		, lt::counters::utp_packet_resend);
 	TEST_EQUAL(lt::find_metric_idx("utp.utp_fast_retransmit")
 		, lt::counters::utp_fast_retransmit);
+}
+
+namespace {
+
+// Exercise the public forwarding interface used by clients that wrap a backend.
+struct stats_disk final : disk_interface
+{
+	stats_disk(std::unique_ptr<disk_interface> d, std::atomic<int>& calls)
+		: disk(std::move(d)), snapshots(calls) {}
+
+	disk_io_stats get_disk_io_stats() const override
+	{
+		++snapshots;
+		return disk->get_disk_io_stats();
+	}
+	storage_holder new_torrent(storage_params const& p, std::shared_ptr<void> const& owner) override
+	{ return disk->new_torrent(p, owner); }
+	void remove_torrent(storage_index_t s) override { disk->remove_torrent(s); }
+	void async_read(storage_index_t s, peer_request const& r,
+		std::function<void(disk_buffer_holder, storage_error const&)> cb, disk_job_flags_t f) override
+	{ disk->async_read(s, r, std::move(cb), f); }
+	bool async_write(storage_index_t s, peer_request const& r, char const* b, std::shared_ptr<disk_observer> o,
+		std::function<void(storage_error const&)> cb, disk_job_flags_t f) override
+	{ return disk->async_write(s, r, b, std::move(o), std::move(cb), f); }
+	void async_hash(storage_index_t s, piece_index_t p, span<sha256_hash> h, disk_job_flags_t f,
+		std::function<void(piece_index_t, sha1_hash const&, storage_error const&)> cb) override
+	{ disk->async_hash(s, p, h, f, std::move(cb)); }
+	void async_hash2(storage_index_t s, piece_index_t p, int off, disk_job_flags_t f,
+		std::function<void(piece_index_t, sha256_hash const&, storage_error const&)> cb) override
+	{ disk->async_hash2(s, p, off, f, std::move(cb)); }
+	void async_move_storage(storage_index_t s, std::string p, move_flags_t f,
+		std::function<void(status_t, std::string const&, storage_error const&)> cb) override
+	{ disk->async_move_storage(s, std::move(p), f, std::move(cb)); }
+	void async_release_files(storage_index_t s, std::function<void()> cb) override
+	{ disk->async_release_files(s, std::move(cb)); }
+	void async_check_files(storage_index_t s, add_torrent_params const* rd, aux::vector<std::string, file_index_t> links,
+		std::function<void(status_t, storage_error const&)> cb) override
+	{ disk->async_check_files(s, rd, std::move(links), std::move(cb)); }
+	void async_stop_torrent(storage_index_t s, std::function<void()> cb) override
+	{ disk->async_stop_torrent(s, std::move(cb)); }
+	void async_rename_file(storage_index_t s, file_index_t i, std::string n,
+		std::function<void(std::string const&, file_index_t, storage_error const&)> cb) override
+	{ disk->async_rename_file(s, i, std::move(n), std::move(cb)); }
+	void async_delete_files(storage_index_t s, remove_flags_t f, std::function<void(storage_error const&)> cb) override
+	{ disk->async_delete_files(s, f, std::move(cb)); }
+	using priorities = aux::vector<download_priority_t, file_index_t>;
+	void async_set_file_priority(storage_index_t s, priorities p,
+		std::function<void(storage_error const&, priorities)> cb) override
+	{ disk->async_set_file_priority(s, std::move(p), std::move(cb)); }
+	void async_clear_piece(storage_index_t s, piece_index_t p, std::function<void(piece_index_t)> cb) override
+	{ disk->async_clear_piece(s, p, std::move(cb)); }
+	void update_stats_counters(counters& c) const override { disk->update_stats_counters(c); }
+	std::vector<open_file_state> get_status(storage_index_t s) const override { return disk->get_status(s); }
+	void abort(bool wait) override { disk->abort(wait); }
+	void submit_jobs() override { disk->submit_jobs(); }
+	void settings_updated() override { disk->settings_updated(); }
+
+	std::unique_ptr<disk_interface> disk;
+	std::atomic<int>& snapshots;
+};
+
+} // anonymous namespace
+
+TORRENT_TEST(session_disk_io_stats)
+{
+	static_assert(TORRENT_DISK_IO_STATS_VERSION == 1);
+	std::atomic<int> calls{0};
+	lt::session_params params(settings());
+	params.disk_io_constructor = [&](io_context& ios, settings_interface const& sett, counters& c) {
+		return std::make_unique<stats_disk>(pread_disk_io_constructor(ios, sett, c), calls);
+	};
+	lt::session ses(std::move(params));
+	auto const snapshot = [&] {
+		ses.post_session_stats();
+		auto const* a = alert_cast<session_stats_alert>(wait_for_alert(ses, session_stats_alert::alert_type));
+		TEST_CHECK(a);
+		if (!a) return disk_io_stats{};
+		TEST_EQUAL(a->counters().size(), counters::num_counters);
+		return a->disk_io;
+	};
+	auto const empty = snapshot();
+	TEST_EQUAL(empty.backend, "Pread/pwrite");
+	TEST_CHECK(empty.devices.empty());
+	TEST_EQUAL(calls.load(), 1);
+	auto atp = ::create_torrent(nullptr, "private-torrent-name", 16384, 2, false);
+	atp.save_path = ".";
+	atp.flags &= ~(torrent_flags::paused | torrent_flags::auto_managed);
+	ses.add_torrent(std::move(atp));
+	auto const active = snapshot();
+	TEST_EQUAL(calls.load(), 2);
+	TEST_EQUAL(active.backend, empty.backend);
+	TEST_CHECK(!active.devices.empty());
+	for (auto const& device : active.devices)
+	{
+		TEST_CHECK(!device.id.empty());
+		TEST_CHECK(device.name.find("private-torrent-name") == std::string::npos);
+		TEST_CHECK(device.id.find("private-torrent-name") == std::string::npos);
+	}
 }
 
 TORRENT_TEST(paused_session)

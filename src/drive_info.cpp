@@ -33,6 +33,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "libtorrent/config.hpp"
 #include "libtorrent/aux_/drive_info.hpp"
 #include "libtorrent/aux_/path.hpp"
+#include "libtorrent/aux_/utf8.hpp"
 
 #include <string>
 #include <string_view>
@@ -92,10 +93,11 @@ std::string device_number(dev_t const dev)
 }
 
 // Anonymous device numbers can differ across datasets on the same filesystem.
-std::string mount_source(std::string const& path)
+std::string mount_source(std::string const& path, std::string& name)
 {
 #if defined TORRENT_ANDROID && __ANDROID_API__ < 21
 	TORRENT_UNUSED(path);
+	TORRENT_UNUSED(name);
 	return {};
 #else
 	std::unique_ptr<char, decltype(&std::free)> const resolved(
@@ -119,6 +121,7 @@ std::string mount_source(std::string const& path)
 		longest = dir.size();
 		type = entry.mnt_type;
 		source = entry.mnt_fsname;
+		name = dir == "/" ? "/" : lt::filename(entry.mnt_dir);
 	}
 	if (type == "zfs") return "zfs:" + source.substr(0, source.find('/'));
 	if (type != "btrfs") return {};
@@ -402,9 +405,21 @@ drive_info get_drive_info(std::string const&)
 #endif
 
 
-std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id_cache& volume_cache)
+std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id_cache& volume_cache
+	, bool const collect_names)
 {
 	static std::vector<std::string> const unknown{std::string{}};
+	std::string label;
+	auto const remember_name = [&](std::vector<std::string> const& disks) {
+		if (label.empty() || (label.find_first_of("@/\\:\r\n") != std::string::npos && label != "/")) return;
+		for (string_view text(label); !text.empty(); )
+		{
+			auto const [cp, len] = parse_utf8_codepoint(text);
+			if (cp < 32 || cp == 127) return;
+			text.remove_prefix(std::size_t(len));
+		}
+		for (auto const& disk : disks) volume_cache.names[disk].insert(label);
+	};
 	[[maybe_unused]] auto const cached = [&](std::string const& volume, auto const& discover)
 		-> std::vector<std::string> const& {
 		auto const i = volume_cache.volumes.find(volume);
@@ -414,6 +429,7 @@ std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id
 		if (disks.empty()) disks.push_back("volume:" + volume);
 		std::sort(disks.begin(), disks.end());
 		disks.erase(std::unique(disks.begin(), disks.end()), disks.end());
+		if (collect_names) remember_name(disks);
 		return volume_cache.volumes.emplace(volume, std::move(disks)).first->second;
 	};
 #if defined TORRENT_LINUX
@@ -423,10 +439,11 @@ std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id
 	auto const number = device_number(st.st_dev);
 	return cached(number, [&](auto& disks) {
 		physical_disks(whole_block_device("/sys/dev/block/" + number), disks);
-		if (disks.empty() && major(st.st_dev) == 0)
+		if (collect_names || (disks.empty() && major(st.st_dev) == 0))
 		{
-			auto source = mount_source(path);
-			if (!source.empty()) disks.push_back(std::move(source));
+			auto source = mount_source(path, label);
+			if (disks.empty() && major(st.st_dev) == 0 && !source.empty())
+				disks.push_back(std::move(source));
 		}
 	});
 #elif defined TORRENT_WINDOWS && !defined TORRENT_WINRT
@@ -442,13 +459,25 @@ std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id
 	auto const [mount_entry, inserted] = volume_cache.mount_paths.try_emplace(root, nullptr);
 	if (!inserted) return *mount_entry->second;
 
+	// Use only drive letters, never the directory containing a mount point
+	// or a UNC share. Junctions may lead to a different volume.
+	auto const remember_root = [&](std::string const& r) {
+		if (r.size() != 3 || r[1] != ':') return;
+		for (auto const& disk : *mount_entry->second)
+			volume_cache.names[disk].insert(r.substr(0, 2));
+	};
 	std::array<wchar_t, 300> name;
 	if (!GetVolumeNameForVolumeMountPointW(mount.data(), name.data(), DWORD(name.size())))
 	{
 		mount_entry->second = &cached(root, [](auto&) {});
+		remember_root(root);
 		return *mount_entry->second;
 	}
 
+	std::array<wchar_t, 1024> roots{};
+	DWORD length = 0;
+	bool const have_roots = collect_names && GetVolumePathNamesForVolumeNameW(
+		name.data(), roots.data(), DWORD(roots.size()), &length);
 	mount_entry->second = &cached(convert_from_native_path(name.data()), [&](auto& disks) {
 		auto const len = std::wcslen(name.data());
 		if (len == 0 || name[len - 1] != L'\\') return;
@@ -471,12 +500,19 @@ std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id
 		for (DWORD i = 0; i < extent_data.count; ++i)
 			disks.push_back("device:" + std::to_string(extent_data.extents[i].DiskNumber));
 	});
+	if (have_roots)
+	{
+		for (auto p = roots.data(); *p; p += std::wcslen(p) + 1)
+			remember_root(convert_from_native_path(p));
+	}
+	else remember_root(root);
 	return *mount_entry->second;
 #elif defined __APPLE__ && TARGET_OS_OSX
 	struct statfs fs{};
 	if (!stat_volume(input, fs)) return unknown;
 	std::string const source(fs.f_mntfromname);
 	return cached(source, [&](auto& disks) {
+		if (collect_names) label = std::string(fs.f_mntonname) == "/" ? "/" : filename(fs.f_mntonname);
 		if (!(fs.f_flags & MNT_LOCAL)) return;
 		auto const media = volume_service(source);
 		if (media == IO_OBJECT_NULL) return;

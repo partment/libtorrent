@@ -675,6 +675,7 @@ struct TORRENT_EXTRA_EXPORT disk_cache
 
 	std::size_t size() const;
 	std::tuple<std::int64_t, std::int64_t> stats() const;
+	bool write_limited() const { return m_back_pressure.limited(); }
 
 
 	std::optional<int> flush_request(bool urgent = false) const;

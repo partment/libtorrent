@@ -35,6 +35,7 @@ see LICENSE file.
 #include "libtorrent/entry.hpp"
 #include "libtorrent/peer_request.hpp"
 #include "libtorrent/performance_counters.hpp"
+#include "libtorrent/disk_io_stats.hpp"
 #include "libtorrent/operations.hpp" // for operation_t enum
 #include "libtorrent/close_reason.hpp"
 #include "libtorrent/piece_block.hpp"
@@ -2140,7 +2141,8 @@ TORRENT_VERSION_NAMESPACE_4
 	struct TORRENT_EXPORT session_stats_alert final : alert
 	{
 		// internal
-		TORRENT_UNEXPORT session_stats_alert(aux::stack_allocator& alloc, counters const& cnt);
+		TORRENT_UNEXPORT session_stats_alert(aux::stack_allocator& alloc, counters const& cnt
+			, disk_io_stats stats = {});
 
 #if TORRENT_ABI_VERSION == 1
 #include "libtorrent/aux_/disable_deprecation_warnings_push.hpp"
@@ -2165,6 +2167,9 @@ TORRENT_VERSION_NAMESPACE_4
 		//
 		// For more information, see the session-statistics_ section.
 		span<std::int64_t const> counters() const;
+
+		// Captured with this alert, independent of the disk backend's lifetime.
+		disk_io_stats disk_io;
 
 #if TORRENT_ABI_VERSION == 1
 		TORRENT_DEPRECATED std::array<std::int64_t, counters::num_counters> const values;

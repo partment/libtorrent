@@ -91,14 +91,15 @@ struct posix_disk_io final : disk_interface
 	{
 		auto st = std::make_shared<posix_torrent>(
 			params, owner, m_settings.get_bool(settings_pack::disable_hash_checks));
-		auto layout = aux::initial_disk_devices(std::string(params.path));
+		auto layout = !params.has_initial_check && m_threads.max_threads() == 0
+			? st->storage.disk_devices() : aux::initial_disk_devices(std::string(params.path));
 		std::unique_lock<std::mutex> l(m_job_mutex);
 		storage_index_t const idx = m_torrents.add(st);
 		auto rollback = aux::scope_end([&] {
 			m_devices.remove_storage(idx);
 			m_torrents.remove(idx);
 		});
-		m_devices.set_storage(idx, params.files, std::move(layout));
+		st->storage.device_map = m_devices.set_storage(idx, params.files, std::move(layout));
 		refresh_disk_threads();
 		rollback.disarm();
 		l.unlock();
@@ -226,6 +227,13 @@ struct posix_disk_io final : disk_interface
 		m_threads.submit_jobs();
 	}
 
+	disk_io_stats get_disk_io_stats() const override
+	{
+		std::lock_guard<std::mutex> l(m_job_mutex);
+		return m_devices.snapshot("POSIX", m_settings.get_int(settings_pack::aio_threads),
+			m_threads.max_threads(), 0, m_settings.get_int(settings_pack::max_queued_disk_bytes), {});
+	}
+
 	void update_stats_counters(counters& c) const override
 	{
 		std::lock_guard<std::mutex> l(m_job_mutex);
@@ -275,6 +283,7 @@ private:
 			m_completed_jobs.abort_job(m_ios, j.release());
 			return;
 		}
+		m_devices.enqueue(*j->storage->storage.device_map, *j);
 		m_threads.push_back(j.release());
 		if (m_threads.max_threads() > 0) return;
 
@@ -349,6 +358,7 @@ private:
 		m_devices.start(drives, false);
 		bool const cancel = m_abort && (std::holds_alternative<job::hash>(j->action)
 			|| std::holds_alternative<job::hash2>(j->action));
+		auto const active = m_devices.begin_job(*st->storage.device_map, *j, false, cancel);
 		l.unlock();
 
 		m_stats_counters.inc_stats_counter(counters::num_running_disk_jobs);
@@ -389,6 +399,7 @@ private:
 		m_completed_jobs.append(m_ios, std::move(completed));
 
 		l.lock();
+		m_devices.end_job(active);
 		m_devices.finish(drives, false);
 		--st->running;
 		st->fence_running = false;

@@ -89,6 +89,7 @@ posix_storage::~posix_storage()
 			m_file_priority.resize(prio.size(), default_priority);
 
 		filenames const fs = names();
+		disk_copy_stats stats(device_map.get());
 		for (file_index_t i : prio.range())
 		{
 			// pad files always have priority 0.
@@ -100,20 +101,23 @@ posix_storage::~posix_storage()
 			{
 				if (m_part_file && use_partfile(i))
 				{
-					m_part_file->export_file([this, i, &ec](std::int64_t file_offset, span<char> buf)
+					stats.set_paths(combine_path(combine_path(m_save_path, m_part_file_dir), m_part_file_name),
+						fs.file_path(i, m_save_path));
+					m_part_file->export_file([this, i, &ec, &stats](std::int64_t file_offset, span<char> buf)
 					{
 						// move stuff out of the part file
 						file_pointer const f = open_file(i, open_mode::write, file_offset, ec);
 						if (ec) return;
 						int const r = static_cast<int>(std::fwrite(buf.data(), 1
 							, static_cast<std::size_t>(buf.size()), f.file()));
+						stats.write(r);
 						if (r != buf.size())
 						{
 							if (std::ferror(f.file())) ec.ec.assign(errno, generic_category());
 							else ec.ec.assign(errors::file_too_short, libtorrent_category());
 							return;
 						}
-					}, fs.file_offset(i), fs.file_size(i), ec.ec);
+					}, fs.file_offset(i), fs.file_size(i), ec.ec, &stats);
 
 					if (ec)
 					{
@@ -170,6 +174,7 @@ posix_storage::~posix_storage()
 				, std::int64_t const file_offset
 				, span<char> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			// reading from a pad file yields zeroes
 			if (files().pad_file_at(file_index)) return aux::read_zeroes(buf);
 
@@ -181,7 +186,7 @@ posix_storage::~posix_storage()
 
 				error_code e;
 				peer_request map = files().map_file(file_index, file_offset, 0);
-				int const ret = m_part_file->read(buf, map.piece, map.start, e);
+				int const ret = m_part_file->read(buf, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -209,6 +214,7 @@ posix_storage::~posix_storage()
 				else ec.ec.assign(errors::file_too_short, libtorrent_category());
 			}
 			ret += r;
+			stats.read(r);
 
 			// we either get an error or 0 or more bytes read
 			TORRENT_ASSERT(ec.ec || ret > 0);
@@ -230,6 +236,7 @@ posix_storage::~posix_storage()
 				, std::int64_t const file_offset
 				, span<char const> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			if (files().pad_file_at(file_index))
 			{
 				// writing to a pad-file is a no-op
@@ -245,7 +252,7 @@ posix_storage::~posix_storage()
 				error_code e;
 				peer_request map = files().map_file(file_index
 					, file_offset, 0);
-				int const ret = m_part_file->write(buf, map.piece, map.start, e);
+				int const ret = m_part_file->write(buf, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -272,6 +279,7 @@ posix_storage::~posix_storage()
 				else ec.ec.assign(errors::file_too_short, libtorrent_category());
 			}
 			ret += r;
+			stats.write(r);
 
 			// invalidate our stat cache for this file, since
 			// we're writing to it
@@ -350,6 +358,7 @@ posix_storage::~posix_storage()
 		, move_flags_t const flags, storage_error& ec)
 	{
 		lt::status_t ret{};
+		disk_copy_stats stats(device_map.get());
 		auto move_partfile = [&](std::string const& new_save_path, error_code& e)
 		{
 			if (!m_part_file) return;
@@ -364,7 +373,7 @@ posix_storage::~posix_storage()
 			{
 				new_part_file_dir = new_save_path;
 			}
-			m_part_file->move_partfile(new_part_file_dir, e);
+			m_part_file->move_partfile(new_part_file_dir, e, &stats);
 		};
 		std::tie(ret, m_save_path) = aux::move_storage(
 			names()
@@ -372,7 +381,7 @@ posix_storage::~posix_storage()
 			, sp
 			, std::move(move_partfile)
 			, flags
-			, ec);
+			, ec, &stats);
 
 		// clear the stat cache in case the new location has new files
 		m_stat_cache.clear();
@@ -384,7 +393,8 @@ posix_storage::~posix_storage()
 	{
 		TORRENT_ASSERT(index >= file_index_t(0));
 		TORRENT_ASSERT(index < files().end_file());
-		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec);
+		disk_copy_stats stats(device_map.get());
+		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec, &stats);
 	}
 
 	status_t posix_storage::initialize(settings_interface const&, storage_error& ec)

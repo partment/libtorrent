@@ -20,6 +20,7 @@ see LICENSE file.
 #include "libtorrent/fwd.hpp"
 #include "libtorrent/units.hpp"
 #include "libtorrent/disk_buffer_holder.hpp"
+#include "libtorrent/disk_io_stats.hpp"
 #include "libtorrent/aux_/vector.hpp"
 #include "libtorrent/aux_/export.hpp"
 #include "libtorrent/storage_defs.hpp"
@@ -373,6 +374,9 @@ namespace file_open_mode {
 		// function is called to allow the disk I/O object to react to any
 		// changed settings relevant to its operations.
 		virtual void settings_updated() = 0;
+
+		// Return an owned snapshot. An empty backend indicates no support.
+		virtual disk_io_stats get_disk_io_stats() const { return {}; }
 
 		// hidden
 		virtual ~disk_interface() {}

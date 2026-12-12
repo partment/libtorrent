@@ -164,6 +164,11 @@ struct open_file_state;
 struct disk_interface;
 struct storage_holder;
 
+// include/libtorrent/disk_io_stats.hpp
+struct disk_job_counts;
+struct disk_device_stats;
+struct disk_io_stats;
+
 // include/libtorrent/disk_observer.hpp
 struct disk_observer;
 

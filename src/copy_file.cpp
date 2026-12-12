@@ -13,6 +13,7 @@ see LICENSE file.
 #include "libtorrent/aux_/file.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/storage_utils.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 
 #ifdef TORRENT_WINDOWS
 // windows part
@@ -183,10 +184,11 @@ void copy_range(HANDLE const in_handle,
 			return;
 		}
 
+		if (buf.stats) buf.stats->read(num_read);
 		len -= num_read;
 		error_code write_error;
 		int const num_written = pwrite_all(
-			out_handle, span<char const>(buf.buffer.data(), num_read), in_offset, write_error);
+			out_handle, span<char const>(buf.buffer.data(), num_read), in_offset, write_error, buf.stats);
 		if (write_error)
 		{
 			se.operation = operation_t::file_write;
@@ -198,6 +200,23 @@ void copy_range(HANDLE const in_handle,
 	}
 	return;
 }
+
+#ifndef TORRENT_WINRT
+struct copy_progress
+{
+	disk_copy_stats& stats;
+	std::int64_t transferred = 0;
+
+	static DWORD CALLBACK update(LARGE_INTEGER, LARGE_INTEGER total, LARGE_INTEGER, LARGE_INTEGER,
+		DWORD, DWORD, HANDLE, HANDLE, LPVOID context)
+	{
+		auto& self = *static_cast<copy_progress*>(context);
+		self.stats.copied(total.QuadPart - self.transferred);
+		self.transferred = total.QuadPart;
+		return PROGRESS_CONTINUE;
+	}
+};
+#endif
 
 } // anonymous namespace
 
@@ -216,19 +235,33 @@ void copy_file(
 		return;
 	}
 
+	if (buf.stats) buf.stats->set_paths(inf, newf);
+	std::int64_t const in_size = (std::int64_t(in_stat.nFileSizeHigh) << 32)
+		| in_stat.nFileSizeLow;
 	if ((in_stat.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) == 0)
 	{
 		// if the input file is not sparse, use the system copy function
+#ifndef TORRENT_WINRT
+		if (buf.stats)
+		{
+			copy_progress progress{*buf.stats};
+			if (!CopyFileExW(f1.c_str(), f2.c_str(), &copy_progress::update, &progress, nullptr, 0))
+			{
+				se.operation = operation_t::file_copy;
+				se.ec.assign(GetLastError(), system_category());
+			}
+			else buf.stats->copied(in_size - progress.transferred);
+			return;
+		}
+#endif
 		if (CopyFileW(f1.c_str(), f2.c_str(), false) == 0)
 		{
 			se.operation = operation_t::file_copy;
 			se.ec.assign(GetLastError(), system_category());
 		}
+		else if (buf.stats) buf.stats->copied(in_size);
 		return;
 	}
-
-	std::int64_t const in_size = (std::int64_t(in_stat.nFileSizeHigh) << 32)
-		| in_stat.nFileSizeLow;
 
 #ifdef TORRENT_WINRT
 	aux::win_file_handle in_handle = ::CreateFile2(f1.c_str()
@@ -381,11 +414,12 @@ std::int64_t copy_range_fallback(int const fd_in,
 			se.ec.assign(errno, system_category());
 			return -1;
 		}
+		if (buf.stats) buf.stats->read(num_read);
 		len -= num_read;
 
 		error_code write_error;
 		int const num_written = pwrite_all(
-			fd_out, span<char const>(buf.buffer.data(), num_read), in_offset, write_error);
+			fd_out, span<char const>(buf.buffer.data(), num_read), in_offset, write_error, buf.stats);
 		if (write_error)
 		{
 			se.operation = operation_t::file_write;
@@ -438,6 +472,7 @@ std::int64_t copy_range(int const fd_in,
 			return -1;
 		}
 
+		if (buf.stats) buf.stats->copied(ret);
 		len -= ret;
 		total_copied += ret;
 	}
@@ -577,6 +612,7 @@ void copy_file(
 		return;
 	}
 
+	if (buf.stats) buf.stats->set_paths(inf, newf);
 	bool const input_is_sparse = in_stat.st_size > off_t(in_stat.st_blocks) * 512;
 
 	// if the source file is not sparse we'll end up copying every byte anyway,
@@ -605,6 +641,15 @@ void copy_file(
 		{
 			se.operation = operation_t::file_copy;
 			se.ec.assign(errno, system_category());
+		}
+		if (buf.stats)
+		{
+			off_t copied = 0;
+			if (!se) copied = in_stat.st_size;
+#ifdef COPYFILE_STATE_COPIED
+			else if (state) copyfile_state_get(state, COPYFILE_STATE_COPIED, &copied);
+#endif
+			buf.stats->copied(copied);
 		}
 		copyfile_state_free(state);
 		return;
@@ -674,6 +719,31 @@ void copy_file(
 }
 
 #endif // TORRENT_WINDOWS
+
+void rename_with_progress(std::string const& from, std::string const& to,
+	error_code& ec, disk_copy_stats* const stats)
+{
+#if defined TORRENT_WINDOWS && !defined TORRENT_WINRT
+	// The Windows CRT can finish a cross-volume rename by copying the
+	// file itself. Only the copy path issues progress notifications.
+	if (stats)
+	{
+		ec.clear();
+		auto const src = convert_to_native_path_string(from);
+		auto const dst = convert_to_native_path_string(to);
+		if (src == dst) return;
+		stats->set_paths(from, to);
+		copy_progress progress{*stats};
+		if (!MoveFileWithProgressW(src.c_str(), dst.c_str(), &copy_progress::update,
+			&progress, MOVEFILE_COPY_ALLOWED))
+			ec.assign(GetLastError(), system_category());
+		return;
+	}
+#else
+	TORRENT_UNUSED(stats);
+#endif
+	rename(from, to, ec);
+}
 
 }
 }

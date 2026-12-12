@@ -133,6 +133,14 @@ struct TORRENT_EXTRA_EXPORT mmap_disk_io final
 	void async_clear_piece(storage_index_t storage, piece_index_t index
 		, std::function<void(piece_index_t)> handler) override;
 
+	disk_io_stats get_disk_io_stats() const override
+	{
+		std::lock_guard<std::mutex> l(m_job_mutex);
+		return m_devices.snapshot("mmap", m_settings.get_int(settings_pack::aio_threads),
+			m_generic_threads.max_threads(), m_hash_threads.max_threads(),
+			m_settings.get_int(settings_pack::max_queued_disk_bytes), m_store_buffer.write_limited());
+	}
+
 	void update_stats_counters(counters& c) const override;
 
 	std::vector<open_file_state> get_status(storage_index_t) const override;
@@ -302,14 +310,15 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		auto storage = std::make_shared<aux::mmap_storage>(
 			params, m_file_pool, m_settings.get_bool(settings_pack::disable_hash_checks));
 		storage->set_owner(owner);
-		auto layout = aux::initial_disk_devices(std::string(params.path));
+		auto layout = !params.has_initial_check && m_generic_threads.max_threads() == 0
+			? storage->disk_devices() : aux::initial_disk_devices(std::string(params.path));
 		std::unique_lock<std::mutex> l(m_job_mutex);
 		storage_index_t const idx = m_torrents.add(storage);
 		auto rollback = aux::scope_end([&] {
 			m_devices.remove_storage(idx);
 			m_torrents.remove(idx);
 		});
-		m_devices.set_storage(idx, params.files, std::move(layout));
+		storage->device_map = m_devices.set_storage(idx, params.files, std::move(layout));
 		refresh_disk_threads();
 		rollback.disarm();
 		l.unlock();
@@ -372,8 +381,11 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		// abort outstanding jobs belonging to this torrent
 
 		DLOG("aborting hash jobs\n");
-		m_hash_threads.visit_jobs([](aux::disk_job* j)
+		m_hash_threads.visit_jobs([this](aux::disk_job* base)
 		{
+			auto* const j = static_cast<aux::mmap_disk_job*>(base);
+			if (j->flags & aux::disk_job::aborted) return;
+			m_devices.dequeue(*j->storage->device_map, *j);
 			j->flags |= aux::disk_job::aborted;
 		});
 		l.unlock();
@@ -865,8 +877,11 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 			// jobs. These jobs are likely to have a pretty deep queue and
 			// really gain from being cancelled. They can also be restarted
 			// easily.
-			if (j->flags & disk_interface::volatile_read)
+			if ((j->flags & disk_interface::volatile_read) && !(j->flags & aux::disk_job::aborted))
+			{
+				m_devices.dequeue(*j->storage->device_map, *j);
 				j->flags |= aux::disk_job::aborted;
+			}
 		});
 	}
 
@@ -1331,6 +1346,10 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		TORRENT_ASSERT(j->storage);
 		m_stats_counters.inc_stats_counter(aux::fenced_job_counter(j->get_type()));
 
+		{
+			std::lock_guard<std::mutex> l(m_job_mutex);
+			m_devices.enqueue(*j->storage->device_map, *j);
+		}
 		int ret = j->storage->raise_fence(j, m_stats_counters);
 		if (ret == aux::disk_job_fence::fence_post_fence)
 		{
@@ -1381,6 +1400,10 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		// will take ownership of the job and queue it up, in case the fence is up
 		// if the fence flag is set, this job just raised the fence on the storage
 		// and should be scheduled
+		{
+			std::lock_guard<std::mutex> l(m_job_mutex);
+			m_devices.enqueue(*j->storage->device_map, *j);
+		}
 		if (j->storage && j->storage->is_blocked(j, m_stats_counters))
 		{
 			DLOG("blocked job: %s (torrent: %d total: %d)\n"
@@ -1413,8 +1436,11 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 			std::unique_lock<std::mutex> l(m_job_mutex);
 			if (m_generic_threads.empty()) return;
 			auto* j = static_cast<aux::mmap_disk_job*>(m_generic_threads.pop_front());
+			auto const active = m_devices.begin_job(*j->storage->device_map, *j, false);
 			l.unlock();
 			execute_job(j);
+			l.lock();
+			m_devices.end_job(active);
 		}
 	}
 
@@ -1498,12 +1524,14 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 			if (result == aux::wait_result::exit_thread) break;
 			if (result != aux::wait_result::new_job) continue;
 			m_devices.start(drives, hash);
+			auto const active = m_devices.begin_job(*j->storage->device_map, *j, hash);
 			l.unlock();
 
 			TORRENT_ASSERT((j->flags & aux::disk_job::in_progress) || !j->storage);
 			execute_job(j);
 
 			l.lock();
+			m_devices.end_job(active);
 			m_devices.finish(drives, hash);
 			if (m_devices.drives() > 1)
 			{
@@ -1665,6 +1693,7 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 				while (!new_jobs.empty())
 				{
 					auto* j = static_cast<aux::mmap_disk_job*>(new_jobs.pop_front());
+					m_devices.dequeue(*j->storage->device_map, *j);
 					TORRENT_ASSERT((j->flags & aux::disk_job::in_progress) || !j->storage);
 					j->ret = disk_status::fatal_disk_error;
 					j->error = storage_error(boost::asio::error::operation_aborted);
@@ -1702,7 +1731,12 @@ TORRENT_EXPORT std::unique_ptr<disk_interface> mmap_disk_io_constructor(
 		while (!execute_now.empty())
 		{
 			auto* j = static_cast<aux::mmap_disk_job*>(execute_now.pop_front());
+			std::unique_lock<std::mutex> l(m_job_mutex);
+			auto const active = m_devices.begin_job(*j->storage->device_map, *j, false);
+			l.unlock();
 			execute_job(j);
+			l.lock();
+			m_devices.end_job(active);
 		}
 	}
 }

@@ -130,6 +130,7 @@ pread_storage::pread_storage(
 			m_file_priority.resize(prio.size(), default_priority);
 
 		filenames const fs = names();
+		disk_copy_stats stats(device_map.get());
 		for (file_index_t i : prio.range())
 		{
 			// pad files always have priority 0.
@@ -160,17 +161,19 @@ pread_storage::pread_storage(
 				{
 					try
 					{
-						m_part_file->export_file([&f](std::int64_t file_offset, span<char> buf)
+						stats.set_paths(combine_path(combine_path(m_save_path, m_part_file_dir), m_part_file_name),
+							fs.file_path(i, m_save_path));
+						m_part_file->export_file([&f, &stats](std::int64_t file_offset, span<char> buf)
 						{
 							do {
 								error_code err;
-								int const r = pwrite_all(f->fd(), buf, file_offset, err);
+								int const r = pwrite_all(f->fd(), buf, file_offset, err, &stats);
 								if (err)
 									throw_ex<lt::system_error>(err);
 								buf = buf.subspan(r);
 								file_offset += r;
 							} while (buf.size() > 0);
-						}, fs.file_offset(i), fs.file_size(i), ec.ec);
+						}, fs.file_offset(i), fs.file_size(i), ec.ec, &stats);
 						if (ec)
 						{
 							ec.file(i);
@@ -334,7 +337,8 @@ pread_storage::pread_storage(
 		TORRENT_ASSERT(index >= file_index_t(0));
 		TORRENT_ASSERT(index < files().end_file());
 		m_pool.release(storage_index(), index);
-		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec);
+		disk_copy_stats stats(device_map.get());
+		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec, &stats);
 	}
 
 	void pread_storage::release_files(storage_error&)
@@ -390,6 +394,7 @@ pread_storage::pread_storage(
 		m_pool.release(storage_index());
 
 		status_t ret{};
+		disk_copy_stats stats(device_map.get());
 		auto move_partfile = [&](std::string const& new_save_path, error_code& e)
 		{
 			if (!m_part_file) return;
@@ -404,7 +409,7 @@ pread_storage::pread_storage(
 			{
 				new_part_file_dir = new_save_path;
 			}
-			m_part_file->move_partfile(new_part_file_dir, e);
+			m_part_file->move_partfile(new_part_file_dir, e, &stats);
 		};
 		std::tie(ret, m_save_path) = aux::move_storage(
 			names()
@@ -412,7 +417,7 @@ pread_storage::pread_storage(
 			, save_path
 			, std::move(move_partfile)
 			, flags
-			, ec);
+			, ec, &stats);
 
 		// clear the stat cache in case the new location has new files
 		m_stat_cache.clear();
@@ -435,6 +440,7 @@ pread_storage::pread_storage(
 				, std::int64_t const file_offset
 				, span<char> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			// reading from a pad file yields zeroes
 			if (files().pad_file_at(file_index)) return read_zeroes(buf);
 
@@ -446,7 +452,7 @@ pread_storage::pread_storage(
 
 				error_code e;
 				peer_request map = files().map_file(file_index, file_offset, 0);
-				int const ret = m_part_file->read(buf, map.piece, map.start, e);
+				int const ret = m_part_file->read(buf, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -465,7 +471,7 @@ pread_storage::pread_storage(
 			// short reads as errors
 			ec.operation = operation_t::file_read;
 
-			int const ret = pread_all(handle->fd(), buf, file_offset, ec.ec);
+			int const ret = pread_all(handle->fd(), buf, file_offset, ec.ec, &stats);
 			if (ec.ec) {
 				ec.file(file_index);
 				return ret;
@@ -498,6 +504,7 @@ pread_storage::pread_storage(
 				std::int64_t const file_offset,
 				span<span<char> const> const vec,
 				storage_error& ec) {
+				file_io_stats const stats(device_map.get(), file_index);
 				// reading from a pad file yields zeroes
 				if (files().pad_file_at(file_index))
 				{
@@ -520,7 +527,7 @@ pread_storage::pread_storage(
 					for (auto const& b : vec)
 					{
 						error_code e;
-						int const r = m_part_file->read(b, map.piece, map.start, e);
+						int const r = m_part_file->read(b, map.piece, map.start, e, &stats);
 						if (e)
 						{
 							ec.ec = e;
@@ -542,7 +549,7 @@ pread_storage::pread_storage(
 				// short reads as errors
 				ec.operation = operation_t::file_read;
 
-				int const ret = preadv_all(handle->fd(), vec, file_offset, ec.ec);
+				int const ret = preadv_all(handle->fd(), vec, file_offset, ec.ec, &stats);
 				if (ec.ec)
 				{
 					ec.file(file_index);
@@ -571,6 +578,7 @@ pread_storage::pread_storage(
 				, std::int64_t const file_offset
 				, span<span<char const> const> const bufs, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			// writing to a pad-file is a no-op
 			if (files().pad_file_at(file_index))
 				return bufs_size(bufs);
@@ -583,7 +591,7 @@ pread_storage::pread_storage(
 
 				error_code e;
 				peer_request const map = files().map_file(file_index, file_offset, 0);
-				int const ret = m_part_file->writev(bufs, map.piece, map.start, e);
+				int const ret = m_part_file->writev(bufs, map.piece, map.start, e, &stats);
 				if (e)
 				{
 					ec.ec = e;
@@ -606,7 +614,7 @@ pread_storage::pread_storage(
 			// short reads as errors
 			ec.operation = operation_t::file_write;
 
-			int const ret = pwritev_all(handle->fd(), bufs, file_offset, ec.ec);
+			int const ret = pwritev_all(handle->fd(), bufs, file_offset, ec.ec, &stats);
 			if (ec.ec)
 			{
 				ec.file(file_index);
@@ -635,6 +643,7 @@ pread_storage::pread_storage(
 				, std::int64_t const file_offset
 				, span<char const> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			// writing to a pad-file is a no-op
 			if (files().pad_file_at(file_index))
 				return int(buf.size());
@@ -648,7 +657,7 @@ pread_storage::pread_storage(
 				error_code e;
 				peer_request map = files().map_file(file_index
 					, file_offset, 0);
-				int const ret = m_part_file->write(buf, map.piece, map.start, e);
+				int const ret = m_part_file->write(buf, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -672,7 +681,7 @@ pread_storage::pread_storage(
 			// short reads as errors
 			ec.operation = operation_t::file_write;
 
-			int const ret = pwrite_all(handle->fd(), buf, file_offset, ec.ec);
+			int const ret = pwrite_all(handle->fd(), buf, file_offset, ec.ec, &stats);
 			if (ec.ec)
 			{
 				ec.file(file_index);
@@ -705,6 +714,7 @@ pread_storage::pread_storage(
 				, std::int64_t const file_offset
 				, span<char const> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			if (files().pad_file_at(file_index))
 				return hash_zeroes(ph, buf.size());
 
@@ -715,7 +725,7 @@ pread_storage::pread_storage(
 				error_code e;
 				peer_request map = files().map_file(file_index, file_offset, 0);
 				int const ret = m_part_file->hash(ph, buf.size()
-					, map.piece, map.start, e);
+					, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -730,7 +740,7 @@ pread_storage::pread_storage(
 			if (ec) return -1;
 
 			scratch_buffer.resize(std::size_t(buf.size()));
-			int ret = pread_all(handle->fd(), scratch_buffer, file_offset, ec.ec);
+			int ret = pread_all(handle->fd(), scratch_buffer, file_offset, ec.ec, &stats);
 			if (ec.ec)
 			{
 				ec.file(file_index);
@@ -763,6 +773,7 @@ pread_storage::pread_storage(
 		std::int64_t const file_offset = start_offset - files().file_offset(file_index);
 		TORRENT_ASSERT(file_offset >= 0);
 		TORRENT_ASSERT(!files().pad_file_at(file_index));
+		file_io_stats const stats(device_map.get(), file_index);
 
 		if (file_index < m_file_priority.end_index()
 			&& m_file_priority[file_index] == dont_download
@@ -770,7 +781,7 @@ pread_storage::pread_storage(
 		{
 			error_code e;
 			peer_request map = files().map_file(file_index, file_offset, 0);
-			int const ret = m_part_file->hash2(ph, len, map.piece, map.start, e);
+			int const ret = m_part_file->hash2(ph, len, map.piece, map.start, e, &stats);
 
 			if (e)
 			{
@@ -787,7 +798,7 @@ pread_storage::pread_storage(
 
 		std::unique_ptr<char[]> scratch_buffer(new char[std::size_t(len)]);
 		span<char> b = {scratch_buffer.get(), len};
-		int const ret = pread_all(handle->fd(), b, file_offset, error.ec);
+		int const ret = pread_all(handle->fd(), b, file_offset, error.ec, &stats);
 		if (error.ec)
 		{
 			error.operation = operation_t::file_read;

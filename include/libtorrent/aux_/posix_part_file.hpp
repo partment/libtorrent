@@ -28,6 +28,9 @@ see LICENSE file.
 namespace libtorrent {
 namespace aux {
 
+	struct disk_copy_stats;
+	struct file_io_stats;
+
 	using slot_index_t = aux::strong_typedef<int, struct slot_index_tag_t>;
 
 	struct TORRENT_EXTRA_EXPORT posix_part_file
@@ -37,22 +40,26 @@ namespace aux {
 		posix_part_file(std::string path, std::string name, int num_pieces, int piece_size);
 		~posix_part_file();
 
-		int write(span<char const> bufs, piece_index_t piece, int offset, error_code& ec);
-		int read(span<char> buf, piece_index_t piece, int offset, error_code& ec);
-		int hash(hasher& ph, std::ptrdiff_t len, piece_index_t piece, int offset, error_code& ec);
-		int hash2(hasher256& ph, std::ptrdiff_t len, piece_index_t piece, int offset, error_code& ec);
+		int write(span<char const> bufs, piece_index_t piece, int offset, error_code& ec
+			, file_io_stats const* stats = nullptr);
+		int read(span<char> buf, piece_index_t piece, int offset, error_code& ec
+			, file_io_stats const* stats = nullptr);
+		int hash(hasher& ph, std::ptrdiff_t len, piece_index_t piece, int offset, error_code& ec
+			, file_io_stats const* stats = nullptr);
+		int hash2(hasher256& ph, std::ptrdiff_t len, piece_index_t piece, int offset, error_code& ec
+			, file_io_stats const* stats = nullptr);
 
 		// free the slot the given piece is stored in. We no longer need to store this
 		// piece in the part file
 		void free_piece(piece_index_t piece);
 
-		void move_partfile(std::string const& path, error_code& ec);
+		void move_partfile(std::string const& path, error_code& ec, disk_copy_stats* stats = nullptr);
 
 		// the function is called for every block of data belonging to the
 		// specified range that's in the posix_part_file. The first parameter is the
 		// offset within the range
 		void export_file(std::function<void(std::int64_t, span<char>)> f
-			, std::int64_t offset, std::int64_t size, error_code& ec);
+			, std::int64_t offset, std::int64_t size, error_code& ec, file_io_stats const* stats = nullptr);
 
 		// flush the metadata
 		void flush_metadata(error_code& ec);
@@ -74,7 +81,8 @@ namespace aux {
 		}
 
 		template <typename Hasher>
-		int do_hash(Hasher& ph, std::ptrdiff_t len, piece_index_t piece, int offset, error_code& ec);
+		int do_hash(Hasher& ph, std::ptrdiff_t len, piece_index_t piece, int offset, error_code& ec
+			, file_io_stats const* stats);
 
 		std::string m_path;
 		std::string const m_name;

@@ -179,6 +179,7 @@ mmap_storage::mmap_storage(
 			m_file_priority.resize(prio.size(), default_priority);
 
 		filenames const fs = names();
+		disk_copy_stats stats(device_map.get());
 		for (file_index_t i : prio.range())
 		{
 			// pad files always have priority 0.
@@ -207,11 +208,13 @@ mmap_storage::mmap_storage(
 				{
 					try
 					{
-						m_part_file->export_file([&f](std::int64_t file_offset, span<char> buf) {
+						stats.set_paths(combine_path(combine_path(m_save_path, m_part_file_dir), m_part_file_name),
+							fs.file_path(i, m_save_path));
+						m_part_file->export_file([&f, &stats](std::int64_t file_offset, span<char> buf) {
 							if (!f->has_memory_map())
 							{
 								lt::error_code err;
-								aux::pwrite_all(f->fd(), buf, file_offset, err);
+								aux::pwrite_all(f->fd(), buf, file_offset, err, &stats);
 								if (err) throw lt::system_error(err);
 								return;
 							}
@@ -221,8 +224,9 @@ mmap_storage::mmap_storage(
 							sig::try_signal([&]{
 								std::memcpy(const_cast<char*>(file_range.data()), buf.data()
 									, static_cast<std::size_t>(buf.size()));
-								});
-						}, fs.file_offset(i), fs.file_size(i), ec.ec);
+							});
+							stats.write(buf.size());
+						}, fs.file_offset(i), fs.file_size(i), ec.ec, &stats);
 
 						if (ec)
 						{
@@ -435,7 +439,8 @@ mmap_storage::mmap_storage(
 		TORRENT_ASSERT(index >= file_index_t(0));
 		TORRENT_ASSERT(index < files().end_file());
 		m_pool.release(storage_index(), index);
-		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec);
+		disk_copy_stats stats(device_map.get());
+		aux::rename_file(files(), m_renamed_files, index, new_filename, m_save_path, ec, &stats);
 	}
 
 	void mmap_storage::release_files(storage_error&)
@@ -492,6 +497,7 @@ mmap_storage::mmap_storage(
 		m_pool.release(storage_index());
 
 		status_t ret;
+		disk_copy_stats stats(device_map.get());
 		auto move_partfile = [&](std::string const& new_save_path, error_code& e)
 		{
 			if (!m_part_file) return;
@@ -506,7 +512,7 @@ mmap_storage::mmap_storage(
 			{
 				new_part_file_dir = new_save_path;
 			}
-			m_part_file->move_partfile(new_part_file_dir, e);
+			m_part_file->move_partfile(new_part_file_dir, e, &stats);
 		};
 		std::tie(ret, m_save_path) = aux::move_storage(
 			names()
@@ -514,7 +520,7 @@ mmap_storage::mmap_storage(
 			, std::move(save_path)
 			, std::move(move_partfile)
 			, flags
-			, ec);
+			, ec, &stats);
 
 		// clear the stat cache in case the new location has new files
 		m_stat_cache.clear();
@@ -537,6 +543,7 @@ mmap_storage::mmap_storage(
 				, std::int64_t const file_offset
 				, span<char> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			// reading from a pad file yields zeroes
 			if (files().pad_file_at(file_index)) return aux::read_zeroes(buf);
 
@@ -548,7 +555,7 @@ mmap_storage::mmap_storage(
 
 				error_code e;
 				peer_request map = files().map_file(file_index, file_offset, 0);
-				int const ret = m_part_file->read(buf, map.piece, map.start, e);
+				int const ret = m_part_file->read(buf, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -564,7 +571,7 @@ mmap_storage::mmap_storage(
 			TORRENT_ASSERT(handle);
 
 			if (!handle->has_memory_map())
-				return aux::pread_all(handle->fd(), buf, file_offset, ec.ec);
+				return aux::pread_all(handle->fd(), buf, file_offset, ec.ec, &stats);
 
 			int ret = 0;
 			span<byte const> file_range = handle->range();
@@ -598,6 +605,7 @@ mmap_storage::mmap_storage(
 
 					file_range = file_range.subspan(buf.size());
 					ret += static_cast<int>(buf.size());
+					stats.read(buf.size());
 				}
 			}
 			catch (std::system_error const& err)
@@ -633,6 +641,7 @@ mmap_storage::mmap_storage(
 				, std::int64_t const file_offset
 				, span<char const> buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			if (files().pad_file_at(file_index))
 			{
 				// writing to a pad-file is a no-op
@@ -648,7 +657,7 @@ mmap_storage::mmap_storage(
 				error_code e;
 				peer_request map = files().map_file(file_index
 					, file_offset, 0);
-				int const ret = m_part_file->write(buf, map.piece, map.start, e);
+				int const ret = m_part_file->write(buf, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -674,7 +683,7 @@ mmap_storage::mmap_storage(
 			ec.operation = operation_t::file_write;
 
 			if (!m_use_mmap_writes || !handle->has_memory_map())
-				return aux::pwrite_all(handle->fd(), buf, file_offset, ec.ec);
+				return aux::pwrite_all(handle->fd(), buf, file_offset, ec.ec, &stats);
 
 			int ret = 0;
 			span<byte> file_range = handle->range().subspan(static_cast<std::ptrdiff_t>(file_offset));
@@ -719,6 +728,7 @@ mmap_storage::mmap_storage(
 					handle->page_out(file_range.first(buf.size()));
 
 				ret = static_cast<int>(buf.size());
+				stats.write(buf.size());
 			}
 			catch (std::system_error const& err)
 			{
@@ -766,6 +776,7 @@ mmap_storage::mmap_storage(
 				, std::int64_t const file_offset
 				, span<char const> const buf, storage_error& ec)
 		{
+			file_io_stats const stats(device_map.get(), file_index);
 			if (files().pad_file_at(file_index))
 				return aux::hash_zeroes(ph, buf.size());
 
@@ -776,7 +787,7 @@ mmap_storage::mmap_storage(
 				error_code e;
 				peer_request map = files().map_file(file_index, file_offset, 0);
 				int const ret = m_part_file->hash(ph, buf.size()
-					, map.piece, map.start, e);
+					, map.piece, map.start, e, &stats);
 
 				if (e)
 				{
@@ -793,7 +804,7 @@ mmap_storage::mmap_storage(
 			if (!handle->has_memory_map())
 			{
 				scratch.resize(std::size_t(buf.size()));
-				int const ret = aux::pread_all(handle->fd(), scratch, file_offset, ec.ec);
+				int const ret = aux::pread_all(handle->fd(), scratch, file_offset, ec.ec, &stats);
 				if (ec) return -1;
 				ph.update(scratch);
 				return ret;
@@ -812,6 +823,7 @@ mmap_storage::mmap_storage(
 						ph.update({const_cast<char const*>(file_range.data()), file_range.size()});
 					});
 					ret += static_cast<int>(file_range.size());
+					stats.read(file_range.size());
 					if (flags & disk_interface::volatile_read)
 						handle->dont_need(file_range);
 					if (flags & disk_interface::flush_piece)
@@ -853,6 +865,7 @@ mmap_storage::mmap_storage(
 		std::int64_t const file_offset = start_offset - files().file_offset(file_index);
 		TORRENT_ASSERT(file_offset >= 0);
 		TORRENT_ASSERT(!files().pad_file_at(file_index));
+		file_io_stats const stats(device_map.get(), file_index);
 
 		if (file_index < m_file_priority.end_index()
 			&& m_file_priority[file_index] == dont_download
@@ -861,7 +874,7 @@ mmap_storage::mmap_storage(
 			error_code e;
 			peer_request map = files().map_file(file_index, file_offset, 0);
 			int const ret = m_part_file->hash2(ph, len
-				, map.piece, map.start, e);
+				, map.piece, map.start, e, &stats);
 
 			if (e)
 			{
@@ -879,7 +892,7 @@ mmap_storage::mmap_storage(
 		if (!handle->has_memory_map())
 		{
 			std::vector<char> scratch(static_cast<std::size_t>(len));
-			int const ret = aux::pread_all(handle->fd(), scratch, file_offset, error.ec);
+			int const ret = aux::pread_all(handle->fd(), scratch, file_offset, error.ec, &stats);
 			if (error)
 			{
 				error.file(file_index);
@@ -926,6 +939,7 @@ mmap_storage::mmap_storage(
 			return -1;
 		}
 
+		stats.read(file_range.size());
 		return static_cast<int>(file_range.size());
 	}
 

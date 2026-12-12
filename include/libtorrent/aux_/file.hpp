@@ -61,21 +61,27 @@ namespace libtorrent::aux {
 	const handle_type invalid_handle = -1;
 #endif
 
+	struct file_io_stats;
+
 	TORRENT_EXTRA_EXPORT int pwrite_all(
-		handle_type handle, span<char const> buf, std::int64_t file_offset, error_code& ec);
+		handle_type handle, span<char const> buf, std::int64_t file_offset, error_code& ec
+		, file_io_stats const* stats = nullptr);
 
 	int pwritev_all(handle_type handle
 		, span<span<char const> const> bufs
 		, std::int64_t file_offset
-		, error_code& ec);
+		, error_code& ec
+		, file_io_stats const* stats = nullptr);
 
 	int pread_all(handle_type handle
 		, span<char> buf
 		, std::int64_t file_offset
-		, error_code& ec);
+		, error_code& ec
+		, file_io_stats const* stats = nullptr);
 
 	int preadv_all(
-		handle_type handle, span<span<char> const> bufs, std::int64_t file_offset, error_code& ec);
+		handle_type handle, span<span<char> const> bufs, std::int64_t file_offset, error_code& ec
+		, file_io_stats const* stats = nullptr);
 
 	void advise_dont_need(handle_type handle, std::int64_t offset, std::int64_t len);
 	void sync_file(handle_type handle, std::int64_t offset, std::int64_t len);

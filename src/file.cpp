@@ -44,6 +44,7 @@ see LICENSE file.
 #endif
 
 #include "libtorrent/aux_/file.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/aux_/path.hpp" // for convert_to_native_path_string
 #include "libtorrent/aux_/string_util.hpp"
 #include <algorithm> // for std::min
@@ -141,7 +142,7 @@ namespace {
 	int pwritev_all(handle_type const handle
 		, span<span<char const> const> bufs
 		, std::int64_t file_offset
-		, error_code& ec)
+		, error_code& ec, file_io_stats const* const stats)
 	{
 		int ret = 0;
 		TORRENT_ALLOCA(vec, iovec, bufs.size());
@@ -164,6 +165,7 @@ namespace {
 				ec = error_code(errno, system_category());
 				return -1;
 			}
+			if (stats) stats->write(r);
 			ret += r;
 			file_offset += r;
 			vec = advance_iovec(vec, r);
@@ -174,11 +176,11 @@ namespace {
 	int pwritev_all(handle_type const handle
 		, span<span<char const> const> bufs
 		, std::int64_t file_offset
-		, error_code& ec)
+		, error_code& ec, file_io_stats const* const stats)
 	{
 		TORRENT_ASSERT(bufs.size() > 0);
 		if (bufs.size() == 1)
-			return pwrite_all(handle, bufs[0], file_offset, ec);
+			return pwrite_all(handle, bufs[0], file_offset, ec, stats);
 
 		// bufs is always one contiguous range in the file (callers only ever
 		// batch adjacent byte ranges), so write it in one call from a scratch
@@ -195,7 +197,7 @@ namespace {
 			pos += b.size();
 		}
 
-		return pwrite_all(handle, {scratch.get(), total}, file_offset, ec);
+		return pwrite_all(handle, {scratch.get(), total}, file_offset, ec, stats);
 	}
 #endif
 
@@ -203,7 +205,7 @@ namespace {
 	int preadv_all(handle_type const handle,
 		span<span<char> const> bufs,
 		std::int64_t file_offset,
-		error_code& ec)
+		error_code& ec, file_io_stats const* const stats)
 	{
 		int ret = 0;
 		TORRENT_ALLOCA(vec, iovec, bufs.size());
@@ -227,6 +229,7 @@ namespace {
 				ec = error_code(errno, system_category());
 				return -1;
 			}
+			if (stats) stats->read(r);
 			ret += int(r);
 			file_offset += r;
 			vec = advance_iovec(vec, r);
@@ -238,11 +241,11 @@ namespace {
 	int preadv_all(handle_type const handle,
 		span<span<char> const> bufs,
 		std::int64_t file_offset,
-		error_code& ec)
+		error_code& ec, file_io_stats const* const stats)
 	{
 		TORRENT_ASSERT(bufs.size() > 0);
 		if (bufs.size() == 1)
-			return pread_all(handle, bufs[0], file_offset, ec);
+			return pread_all(handle, bufs[0], file_offset, ec, stats);
 
 		// bufs is always one contiguous range in the file (callers only ever
 		// batch adjacent byte ranges), so read it in one call into a scratch
@@ -252,7 +255,7 @@ namespace {
 			total += b.size();
 
 		std::unique_ptr<char[]> const scratch = std::make_unique<char[]>(std::size_t(total));
-		int const ret = pread_all(handle, {scratch.get(), total}, file_offset, ec);
+		int const ret = pread_all(handle, {scratch.get(), total}, file_offset, ec, stats);
 		if (ec)
 			return -1;
 
@@ -267,7 +270,8 @@ namespace {
 #endif
 
 #ifdef TORRENT_WINDOWS
-	int pread_all(handle_type const fd, span<char> buf, std::int64_t offset, error_code& ec)
+	int pread_all(handle_type const fd, span<char> buf, std::int64_t offset, error_code& ec
+		, file_io_stats const* const stats)
 	{
 		int ret = 0;
 		OVERLAPPED ol{};
@@ -296,6 +300,7 @@ namespace {
 				return -1;
 			}
 
+			if (stats) stats->read(bytes_read);
 			ret += int(bytes_read);
 			offset += bytes_read;
 			buf = buf.subspan(bytes_read);
@@ -303,7 +308,8 @@ namespace {
 		return ret;
 	}
 
-	int pwrite_all(handle_type const fd, span<char const> buf, std::int64_t offset, error_code& ec)
+	int pwrite_all(handle_type const fd, span<char const> buf, std::int64_t offset, error_code& ec
+		, file_io_stats const* const stats)
 	{
 		int ret = 0;
 		OVERLAPPED ol{};
@@ -324,6 +330,7 @@ namespace {
 				return -1;
 			}
 
+			if (stats) stats->write(bytes_written);
 			ret += int(bytes_written);
 			offset += bytes_written;
 			buf = buf.subspan(bytes_written);
@@ -336,7 +343,8 @@ namespace {
 	int pread_all(handle_type const handle
 		, span<char> buf
 		, std::int64_t file_offset
-		, error_code& ec)
+		, error_code& ec
+		, file_io_stats const* const stats)
 	{
 		int ret = 0;
 		do {
@@ -351,6 +359,7 @@ namespace {
 				ec = error_code(errno, system_category());
 				return -1;
 			}
+			if (stats) stats->read(r);
 			ret += r;
 			file_offset += r;
 			buf = buf.subspan(r);
@@ -361,7 +370,8 @@ namespace {
 	int pwrite_all(handle_type const handle
 		, span<char const> buf
 		, std::int64_t file_offset
-		, error_code& ec)
+		, error_code& ec
+		, file_io_stats const* const stats)
 	{
 		int ret = 0;
 		do {
@@ -376,6 +386,7 @@ namespace {
 				ec = error_code(errno, system_category());
 				return ret;
 			}
+			if (stats) stats->write(r);
 			ret += r;
 			file_offset += r;
 			buf = buf.subspan(r);

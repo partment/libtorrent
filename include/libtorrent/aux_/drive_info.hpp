@@ -30,7 +30,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 */
 
+#pragma once
+
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -53,8 +56,9 @@ struct drive_id_cache
 {
 	std::map<std::string, std::vector<std::string>> volumes;
 	std::map<std::string, std::vector<std::string> const*> mount_paths;
+	std::map<std::string, std::set<std::string>> names;
 };
-std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id_cache& volume_cache);
+std::vector<std::string> const& get_drive_ids(std::string const& input, drive_id_cache& volume_cache, bool collect_names = false);
 
 }
 }

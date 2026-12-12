@@ -1043,7 +1043,7 @@ TORRENT_TEST(disk_device_scheduler)
 	std::mutex mutex;
 	scheduler devices(mutex);
 	devices.set_cache_blocks(8);
-	devices.set_storage(storage, fs, {{{"hdd", true}, {"ssd", false}}, {{0}, {1}}, {0, 1}});
+	auto const mapping = devices.set_storage(storage, fs, {{{"hdd", true}, {"ssd", false}}, {{0}, {1}}, {0, 1}});
 
 	lt::peer_request const a{lt::piece_index_t{0}, 0, block_size};
 	lt::peer_request const b{lt::piece_index_t{2}, 0, block_size};
@@ -1056,6 +1056,49 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_EQUAL(spanning.size(), 2u);
 	TEST_EQUAL(devices.thread_limit(1), 2);
 	TEST_EQUAL(devices.thread_limit(0), 0);
+
+	// A request that straddles the two files occupies one worker. The
+	// pending bytes split at the boundary, and the queue timer stops at dispatch.
+	auto const snapshot = [&] { return devices.snapshot("mmap", 1, devices.thread_limit(1), 2,
+		8 * block_size, false); };
+	lt::aux::disk_job job;
+	job.action = lt::aux::job::read{{}, {}, std::uint16_t(block_size), lt::piece_index_t{1}, 0};
+	std::function<void(lt::storage_error const&)> callback;
+	devices.account_write(storage, {lt::piece_index_t{1}, 0, block_size}, {}, callback, false);
+	devices.enqueue(*mapping, job);
+	std::this_thread::sleep_for(10ms);
+	auto const queued = snapshot();
+	TEST_EQUAL(queued.queued_jobs, 1);
+	TEST_EQUAL(queued.io_limit, 2);
+	TEST_EQUAL(queued.pending_write_bytes, block_size);
+	TEST_EQUAL(queued.devices.size(), 2u);
+	for (auto const& d : queued.devices)
+	{
+		TEST_EQUAL(d.queued.reads, 1);
+		TEST_CHECK(d.oldest_queued_us >= 9000);
+		TEST_EQUAL(d.pending_write_bytes, block_size / 2);
+		TEST_EQUAL(d.concurrency_limit, d.id == "hdd" ? 2 : 0);
+		TEST_EQUAL(d.hash_limit, d.id == "hdd" ? 1 : 0);
+	}
+	auto const running = devices.begin_job(*mapping, job, false);
+	auto const active = snapshot();
+	TEST_EQUAL(active.io_busy, 1);
+	TEST_EQUAL(active.queued_jobs, 0);
+	TEST_EQUAL(active.total_jobs_started, 1);
+	TEST_CHECK(active.total_queue_time_us >= queued.devices.front().oldest_queued_us);
+	for (auto const& d : active.devices)
+	{
+		TEST_EQUAL(d.running.reads, 1);
+		TEST_EQUAL(d.oldest_running_kind, "read");
+	}
+	std::this_thread::sleep_for(10ms);
+	devices.end_job(running);
+	callback({});
+	TEST_EQUAL(snapshot().total_queue_time_us, active.total_queue_time_us);
+	devices.enqueue(*mapping, job);
+	devices.dequeue(*mapping, job);
+	TEST_EQUAL(snapshot().queued_jobs, 0);
+	TEST_EQUAL(snapshot().total_jobs_started, 1);
 
 	// Hashing one HDD must leave room for regular I/O and hashes on other disks.
 	devices.start(slow, true);
@@ -1100,6 +1143,8 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_CHECK(!devices.account_write(storage, b, {}, writes.back(), false));
 	TEST_EQUAL(slow.front()->write_blocks, 6);
 	TEST_EQUAL(fast.front()->write_blocks, 1);
+	TEST_CHECK(snapshot().devices.front().write_limited);
+	TEST_CHECK(!snapshot().write_limited);
 	writes.back()({});
 	TEST_EQUAL(observer->calls, 0);
 	for (std::size_t i = 0; i < 3; ++i) writes[i]({});
@@ -1121,9 +1166,18 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_EQUAL(slow.front()->write_blocks, 1);
 	TEST_EQUAL(fast.front()->write_blocks, 1);
 	complete({});
+	lt::aux::file_io_stats(mapping.get(), lt::file_index_t{0}).read(block_size);
+	lt::aux::file_io_stats(mapping.get(), lt::file_index_t{1}).read(block_size);
+	for (auto const& d : snapshot().devices)
+	{
+		TEST_EQUAL(d.bytes_read, -1);
+		TEST_EQUAL(d.bytes_written, 0);
+	}
 
 	// A single HDD still serializes hashes without restricting regular I/O.
 	devices.set_storage(storage, fs, {{{"hdd", true}}, {{0}}, {}});
+	TEST_EQUAL(snapshot().devices.front().concurrency_limit, 0);
+	TEST_EQUAL(snapshot().devices.front().hash_limit, 1);
 	devices.start(slow, true);
 	TEST_CHECK(!devices.can_start(slow, true, 16));
 	devices.start(slow, false);
@@ -1137,9 +1191,15 @@ TORRENT_TEST(disk_device_scheduler)
 	complete = {};
 	TEST_CHECK(!devices.account_write(storage, straddling, {}, complete, false));
 	auto const original = devices.storage_devices(storage);
+	devices.enqueue(*mapping, job);
 	devices.set_file(storage, lt::file_index_t{1}, {{{"ssd", false}}, {{0}}, {}});
 	TEST_CHECK(devices.devices_for(storage, a) == slow);
 	TEST_CHECK(devices.devices_for(storage, b) == fast);
+	for (auto const& d : snapshot().devices)
+	{
+		TEST_EQUAL(d.pending_write_bytes, block_size / 2);
+		TEST_EQUAL(d.queued.reads, 1);
+	}
 	TEST_EQUAL(slow.front()->write_blocks, 1);
 	TEST_EQUAL(fast.front()->write_blocks, 1);
 	devices.set_file(storage, lt::file_index_t{0}, {{{"ssd", false}}, {{0}}, {}});
@@ -1147,6 +1207,12 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_CHECK(*original == slow);
 	TEST_EQUAL(slow.front()->write_blocks, 0);
 	TEST_EQUAL(fast.front()->write_blocks, 1);
+	auto const remapped = snapshot();
+	TEST_EQUAL(remapped.devices.size(), 1u);
+	TEST_EQUAL(remapped.devices.front().id, "ssd");
+	TEST_EQUAL(remapped.devices.front().queued.reads, 1);
+	TEST_EQUAL(remapped.devices.front().pending_write_bytes, block_size);
+	devices.dequeue(*mapping, job);
 	complete({});
 	TEST_EQUAL(fast.front()->write_blocks, 0);
 
@@ -1162,6 +1228,17 @@ TORRENT_TEST(disk_device_scheduler)
 	TEST_CHECK(!devices.has_write_pressure());
 	TEST_EQUAL(observer->calls, 2);
 	for (std::size_t i = 1; i < writes.size(); ++i) writes[i]({});
+
+	devices.set_storage(storage, fs, {{{"volume://private@server/file", false, "remote"}}, {{0}}, {}});
+	devices.enqueue(*mapping, job);
+	devices.remove_storage(storage);
+	auto const removed = snapshot();
+	TEST_EQUAL(removed.devices.size(), 1u);
+	TEST_EQUAL(removed.devices.front().type, "remote");
+	TEST_CHECK(removed.devices.front().id.find("private") == std::string::npos);
+	TEST_CHECK(removed.devices.front().name.find("server") == std::string::npos);
+	devices.dequeue(*mapping, job);
+	TEST_CHECK(snapshot().devices.empty());
 }
 
 namespace {
@@ -1206,6 +1283,268 @@ bool wait_for_io(lt::io_context& ios, Done done)
 
 } // anonymous namespace
 
+TORRENT_TEST_DISK_IO(disk_io_stats)
+{
+	constexpr int block = lt::default_block_size;
+	lt::io_context ios;
+	lt::counters cnt;
+	auto sett = lt::default_settings();
+	sett.set_int(lt::settings_pack::aio_threads, 1);
+	sett.set_int(lt::settings_pack::hashing_threads, 2);
+	sett.set_int(lt::settings_pack::max_queued_disk_bytes, 4 * block);
+	auto disk = disk_io(ios, sett, cnt);
+	auto const empty = disk->get_disk_io_stats();
+	TEST_CHECK(empty.backend == "Pread/pwrite" || empty.backend == "mmap" || empty.backend == "POSIX");
+	TEST_EQUAL(empty.io_configured, 1);
+	TEST_EQUAL(empty.io_limit, 1);
+	TEST_EQUAL(empty.hash_limit, empty.backend == "POSIX" ? 0 : 2);
+	TEST_EQUAL(empty.write_limit_bytes, 4 * block);
+	TEST_CHECK(empty.devices.empty());
+	TEST_EQUAL(empty.total_jobs_started, 0);
+	TEST_EQUAL(empty.total_queue_time_us, 0);
+
+	lt::file_storage fs;
+	fs.set_piece_length(2 * block);
+	fs.add_file("stats-data", 2 * block + 73);
+	fs.set_num_pieces(2);
+	lt::renamed_files names;
+	lt::aux::vector<lt::download_priority_t, lt::file_index_t> const priorities;
+	std::string const path = lt::current_working_directory();
+	lt::storage_params params{fs, names, path, {}, lt::storage_mode_sparse, priorities, {}, true, false};
+	params.has_initial_check = true;
+	lt::piece_index_t const piece{0};
+	auto const bytes = generate_piece(piece, 2 * block);
+	std::ofstream("stats-data", std::ios::binary).write(bytes.data(), 2 * block);
+	int done = 0;
+	auto storage = disk->new_torrent(params, {});
+	auto const abort = lt::aux::scope_end([&] {
+		disk->abort(true);
+		ios.restart();
+		ios.poll();
+	});
+	// Workers can pick up work even before submit_jobs(). A merged read
+	// still contributes a queue-time sample for each submitted request.
+	auto const initial = disk->get_disk_io_stats();
+	TEST_EQUAL(initial.devices.size(), 1u);
+	if (initial.devices.empty()) return;
+	for (int offset : {0, block})
+		disk->async_read(storage, {piece, offset, block}, [&](lt::disk_buffer_holder b, lt::storage_error const& e) {
+			TEST_CHECK(b && !e);
+			++done;
+		});
+	disk->async_hash(storage, piece, {}, lt::disk_interface::v1_hash,
+		[&](lt::piece_index_t, lt::sha1_hash const& hash, lt::storage_error const& e) {
+			TEST_CHECK(!e);
+			TEST_CHECK(hash == lt::hasher(bytes.data(), 2 * block).final());
+			++done;
+		});
+	disk->submit_jobs();
+	auto const idle = [&] {
+		auto const s = disk->get_disk_io_stats();
+		return s.io_busy == 0 && s.hash_busy == 0 && s.queued_jobs == 0;
+	};
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 3 && idle(); }));
+	auto const read = disk->get_disk_io_stats();
+	TEST_EQUAL(read.total_jobs_started, 3);
+	TEST_CHECK(read.total_queue_time_us >= 0);
+	TEST_EQUAL(read.devices.front().bytes_read, 4 * block);
+	TEST_EQUAL(read.devices.front().oldest_queued_us, -1);
+	TEST_EQUAL(read.devices.front().oldest_running_us, -1);
+	TEST_CHECK(read.devices.front().oldest_running_kind.empty());
+	TEST_EQUAL(initial.devices.front().bytes_read, 0);
+
+	disk->async_write(storage, {lt::piece_index_t{1}, 0, 73}, bytes.data(), {},
+		[&](lt::storage_error const& e) { TEST_CHECK(!e); ++done; }, lt::disk_interface::flush_piece);
+	disk->async_stop_torrent(storage, [&] { ++done; });
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 5 && idle(); }));
+	auto const stopped = disk->get_disk_io_stats();
+	TEST_EQUAL(stopped.devices.front().bytes_written, 73);
+	TEST_EQUAL(stopped.pending_write_bytes, 0);
+	TEST_CHECK(!stopped.write_limited);
+	storage.reset();
+	TEST_CHECK(disk->get_disk_io_stats().devices.empty());
+	TEST_EQUAL(disk->get_disk_io_stats().backend, empty.backend);
+
+	// A failed read must release its job, without crediting any bytes.
+	lt::error_code ec;
+	lt::remove("stats-data", ec);
+	TEST_CHECK(!ec);
+	storage = disk->new_torrent(params, {});
+	disk->async_read(storage, {piece, 0, block}, [&](lt::disk_buffer_holder, lt::storage_error const& e) {
+		TEST_CHECK(e);
+		++done;
+	});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 6 && idle(); }));
+	TEST_EQUAL(disk->get_disk_io_stats().devices.front().bytes_read, 4 * block);
+
+	// A short file fails the request after the first successful read.
+	// Only those bytes should be counted.
+	std::ofstream("stats-data", std::ios::binary).write(bytes.data(), block / 2);
+	disk->async_read(storage, {piece, 0, block}, [&](lt::disk_buffer_holder, lt::storage_error const& e) {
+		TEST_CHECK(e);
+		++done;
+	});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 7 && idle(); }));
+	TEST_EQUAL(disk->get_disk_io_stats().devices.front().bytes_read, 4 * block + block / 2);
+}
+
+TORRENT_TEST(pread_stats_cache_hit)
+{
+	lt::io_context ios;
+	lt::counters cnt;
+	auto sett = lt::default_settings();
+	sett.set_int(lt::settings_pack::aio_threads, 0);
+	sett.set_int(lt::settings_pack::hashing_threads, 0);
+	constexpr int block = lt::default_block_size;
+	sett.set_int(lt::settings_pack::max_queued_disk_bytes, 8 * block);
+	auto disk = lt::pread_disk_io_constructor(ios, sett, cnt);
+	lt::file_storage fs;
+	fs.set_piece_length(2 * block);
+	fs.add_file("cached", 2 * block);
+	fs.set_num_pieces(1);
+	auto storage = add_test_torrent(*disk, fs, ".", true, false);
+	lt::peer_request const r{lt::piece_index_t{0}, block, block};
+	auto const bytes = generate_piece(r.piece, block);
+	bool written = false, read = false, stopped = false;
+	auto const abort = lt::aux::scope_end([&] { disk->abort(true); });
+	disk->async_write(storage, r, bytes.data(), {}, [&](lt::storage_error const& e) {
+		TEST_CHECK(!e);
+		written = true;
+	});
+	auto const pending = disk->get_disk_io_stats();
+	TEST_EQUAL(pending.pending_write_bytes, block);
+	TEST_EQUAL(pending.devices.front().pending_write_bytes, block);
+	TEST_EQUAL(pending.queued_jobs, 0);
+	TEST_EQUAL(pending.devices.front().queued.writes, 0);
+	TEST_EQUAL(pending.devices.front().bytes_written, 0);
+	disk->async_read(storage, r, [&](lt::disk_buffer_holder buf, lt::storage_error const& e) {
+		TEST_CHECK(!e && buf && std::memcmp(buf.data(), bytes.data(), block) == 0);
+		read = true;
+	});
+	TEST_CHECK(wait_for_io(ios, [&] { return read; }));
+	TEST_EQUAL(disk->get_disk_io_stats().devices.front().bytes_read, 0);
+	disk->async_stop_torrent(storage, [&] { stopped = true; });
+	TEST_CHECK(wait_for_io(ios, [&] { return written && stopped; }));
+	auto const flushed = disk->get_disk_io_stats();
+	TEST_EQUAL(flushed.pending_write_bytes, 0);
+	TEST_EQUAL(flushed.devices.front().bytes_written, block);
+}
+
+TORRENT_TEST_DISK_IO(disk_stats_partfile_export)
+{
+	constexpr int size = lt::default_block_size;
+	auto const root = lt::current_working_directory();
+	auto const second = create_second_volume_path(root);
+	if (second.empty()) return;
+	auto const cleanup = lt::aux::scope_end([&] { lt::error_code ec; remove_all(second, ec); });
+	auto const target = lt::combine_path(second, "restored");
+	lt::file_storage fs;
+	fs.set_piece_length(size);
+	fs.add_file("torrent/a", size / 2);
+	fs.add_file("torrent/b", size / 2);
+	fs.set_num_pieces(1);
+	lt::renamed_files names;
+	names.rename_file(fs, lt::file_index_t{1}, target);
+	lt::aux::vector<lt::download_priority_t, lt::file_index_t> priorities{lt::default_priority, lt::dont_download};
+	lt::storage_params params{fs, names, root, {}, lt::storage_mode_sparse, priorities, {}, true, false};
+	params.has_initial_check = true;
+	lt::piece_index_t const piece{0};
+	auto const bytes = generate_piece(piece, size);
+	int done = 0;
+	lt::io_context ios;
+	lt::counters cnt;
+	auto sett = lt::default_settings();
+	auto disk = disk_io(ios, sett, cnt);
+	auto storage = disk->new_torrent(params, {});
+	auto const abort = lt::aux::scope_end([&] { disk->abort(true); ios.restart(); ios.poll(); });
+	disk->async_check_files(storage, nullptr, {}, [&](lt::status_t, lt::storage_error const& e) {
+		TEST_CHECK(!e);
+		++done;
+	});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 1; }));
+	disk->async_write(storage, {piece, 0, size}, bytes.data(), {}, [&](lt::storage_error const& e) {
+		TEST_CHECK(!e);
+		++done;
+	}, lt::disk_interface::flush_piece);
+	disk->async_release_files(storage, [&] { ++done; });
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 3; }));
+	auto const before = disk->get_disk_io_stats();
+	TEST_EQUAL(before.devices.size(), 1u);
+	if (before.devices.empty()) return;
+	TEST_EQUAL(before.devices.front().bytes_written, size);
+	TEST_CHECK(!std::ifstream(target));
+
+	priorities[lt::file_index_t{1}] = lt::default_priority;
+	disk->async_set_file_priority(storage, priorities, [&](lt::storage_error const& e, auto) {
+		TEST_CHECK(!e);
+		++done;
+	});
+	disk->async_stop_torrent(storage, [&] { ++done; });
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 5; }));
+	std::vector<char> restored(size / 2);
+	std::ifstream file(target, std::ios::binary);
+	file.read(restored.data(), size / 2);
+	TEST_EQUAL(file.gcount(), size / 2);
+	TEST_CHECK(std::equal(restored.begin(), restored.end(), bytes.begin() + size / 2));
+	auto const after = disk->get_disk_io_stats();
+	TEST_EQUAL(after.devices.size(), 2u);
+	for (auto const& d : after.devices)
+	{
+		bool const source = d.id == before.devices.front().id;
+		TEST_EQUAL(d.bytes_read, source ? before.devices.front().bytes_read + size / 2 : 0);
+		TEST_EQUAL(d.bytes_written, source ? size : size / 2);
+	}
+}
+
+TORRENT_TEST_DISK_IO(disk_stats_inline_cross_disk)
+{
+	constexpr int size = lt::default_block_size;
+	auto const root = lt::current_working_directory();
+	auto const second = create_second_volume_path(root);
+	if (second.empty()) return;
+	auto const cleanup = lt::aux::scope_end([&] { lt::error_code ec; remove_all(second, ec); });
+	auto const target = lt::combine_path(second, "data");
+	lt::file_storage fs;
+	fs.set_piece_length(size);
+	fs.add_file("torrent/a", size);
+	fs.add_file("torrent/b", size);
+	fs.set_num_pieces(2);
+	lt::renamed_files names;
+	names.rename_file(fs, lt::file_index_t{1}, target);
+	lt::aux::vector<lt::download_priority_t, lt::file_index_t> priorities;
+	lt::storage_params params{fs, names, root, {}, lt::storage_mode_sparse, priorities, {}, true, false};
+	params.has_initial_check = false;
+	lt::piece_index_t const piece{1};
+	auto const bytes = generate_piece(piece, size);
+	std::ofstream(target, std::ios::binary).write(bytes.data(), size);
+	bool done = false;
+	lt::io_context ios;
+	lt::counters cnt;
+	auto sett = lt::default_settings();
+	sett.set_int(lt::settings_pack::aio_threads, 0);
+	sett.set_int(lt::settings_pack::hashing_threads, 0);
+	auto disk = disk_io(ios, sett, cnt);
+	auto storage = disk->new_torrent(params, {});
+	auto const abort = lt::aux::scope_end([&] { disk->abort(true); });
+	disk->async_read(storage, {piece, 0, size}, [&](lt::disk_buffer_holder b, lt::storage_error const& e) {
+		TEST_CHECK(!e && b && std::memcmp(b.data(), bytes.data(), size) == 0);
+		done = true;
+	});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done; }));
+	auto const layout = lt::aux::discover_disk_devices({fs, names}, root, root, [](auto) { return false; });
+	auto const stats = disk->get_disk_io_stats();
+	TEST_EQUAL(stats.devices.size(), 2u);
+	for (auto const& d : stats.devices)
+		TEST_EQUAL(d.bytes_read, d.id == layout.devices.back().identity ? size : 0);
+}
+
 TORRENT_TEST_DISK_IO(disk_io_cross_device)
 {
 	std::string const first = lt::current_working_directory();
@@ -1241,6 +1580,12 @@ TORRENT_TEST_DISK_IO(disk_io_cross_device)
 	bool stopped = false;
 	lt::piece_index_t const queued_piece{0};
 	auto const queued_bytes = generate_piece(queued_piece, size);
+	// Fill the first block before moving the file so sparse-copy support
+	// doesn't change the number of bytes copied on different filesystems.
+	lt::error_code ec;
+	lt::create_directory("torrent", ec);
+	TEST_CHECK(!ec);
+	std::ofstream("torrent/a", std::ios::binary).write(queued_bytes.data(), size);
 
 	lt::io_context ios;
 	lt::counters cnt;
@@ -1299,11 +1644,160 @@ TORRENT_TEST_DISK_IO(disk_io_cross_device)
 	disk->async_stop_torrent(storage, [&] { stopped = true; });
 	disk->submit_jobs();
 	TEST_CHECK(wait_for_io(ios, [&] { return renamed && stopped && read == 3; }));
+	auto const stats = disk->get_disk_io_stats();
+	TEST_EQUAL(stats.devices.size(), 2u);
+	TEST_EQUAL(stats.pending_write_bytes, 0);
+	TEST_EQUAL(stats.queued_jobs, 0);
+	for (auto const& d : stats.devices)
+	{
+		TEST_CHECK(!d.id.empty() && !d.name.empty());
+		// The 1.5-block file is copied out by the move and back by the
+		// rename. Each disk also serves 1.5 blocks of ordinary reads.
+		TEST_EQUAL(d.bytes_read, 3 * size);
+		TEST_EQUAL(d.bytes_written, d.id == layout.devices.front().identity ? 2 * size : 4 * size);
+	}
+
+	renamed = false;
+	disk->async_rename_file(storage, lt::file_index_t{0}, lt::combine_path(first, "same-volume"),
+		[&](std::string const&, lt::file_index_t, lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			renamed = true;
+		});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return renamed; }));
+
+	// Updating the save path alone must also leave the counters unchanged.
+	move_done = false;
+	disk->async_move_storage(storage, first, lt::move_flags_t::reset_save_path_unchecked,
+		[&](lt::status_t, std::string const&, lt::storage_error const& err) {
+			TEST_CHECK(!err);
+			move_done = true;
+		});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return move_done; }));
+	auto const after = disk->get_disk_io_stats();
+	TEST_EQUAL(after.devices.size(), stats.devices.size());
+	if (after.devices.size() != stats.devices.size()) return;
+	for (std::size_t i = 0; i < after.devices.size(); ++i)
+	{
+		TEST_EQUAL(after.devices[i].id, stats.devices[i].id);
+		TEST_EQUAL(after.devices[i].bytes_read, stats.devices[i].bytes_read);
+		TEST_EQUAL(after.devices[i].bytes_written, stats.devices[i].bytes_written);
+	}
 }
 
 #if defined TORRENT_LINUX && defined F_SETLEASE
-static void test_blocked_device(lt::disk_io_constructor_type const& disk_io, bool const write)
+TORRENT_TEST(pread_fenced_partial_read_stats)
 {
+	constexpr int block = lt::default_block_size;
+	auto const root = lt::current_working_directory();
+	auto const second = create_second_volume_path(root);
+	if (second.empty()) return;
+	auto const cleanup = lt::aux::scope_end([&] { lt::error_code ec; remove_all(second, ec); });
+	lt::file_storage fs;
+	fs.set_piece_length(2 * block);
+	fs.add_file("torrent/a", block);
+	fs.add_file("torrent/b", block);
+	fs.add_file("torrent/gate", block);
+	fs.set_num_pieces(2);
+	lt::renamed_files names;
+	names.rename_file(fs, lt::file_index_t{1}, lt::combine_path(second, "b"));
+	lt::aux::vector<lt::download_priority_t, lt::file_index_t> priorities;
+	lt::storage_params params{fs, names, root, {}, lt::storage_mode_sparse, priorities, {}, true, false};
+	lt::piece_index_t const piece{0};
+	auto const data = generate_piece(piece, 2 * block);
+	lt::error_code ec;
+	lt::create_directory("torrent", ec);
+	TEST_CHECK(!ec);
+	std::ofstream("torrent/a", std::ios::binary).write(data.data(), block);
+	std::ofstream("torrent/gate", std::ios::binary).write(data.data(), block);
+	lt::aux::file_descriptor const first = ::open("torrent/a", O_RDWR | O_CLOEXEC);
+	lt::aux::file_descriptor const gate = ::open("torrent/gate", O_RDWR | O_CLOEXEC);
+	TEST_CHECK(first.fd() >= 0 && gate.fd() >= 0);
+	if (first.fd() < 0 || gate.fd() < 0) return;
+	auto const previous = std::signal(SIGIO, SIG_IGN);
+	TEST_CHECK(previous != SIG_ERR);
+	if (previous == SIG_ERR) return;
+	auto const restore = lt::aux::scope_end([&] { std::signal(SIGIO, previous); });
+	if (::fcntl(first.fd(), F_SETLEASE, F_WRLCK) < 0 || ::fcntl(gate.fd(), F_SETLEASE, F_WRLCK) < 0)
+	{
+		std::printf("skipping partial read stats test: file leases unavailable\n");
+		return;
+	}
+
+	lt::io_context ios;
+	lt::counters cnt;
+	auto sett = lt::default_settings();
+	sett.set_int(lt::settings_pack::aio_threads, 1);
+	sett.set_int(lt::settings_pack::hashing_threads, 0);
+	sett.set_int(lt::settings_pack::max_queued_disk_bytes, 64 * block);
+	auto disk = lt::pread_disk_io_constructor(ios, sett, cnt);
+	int done = 0;
+	auto storage = disk->new_torrent(params, {});
+	auto const abort = lt::aux::scope_end([&] {
+		::fcntl(first.fd(), F_SETLEASE, F_UNLCK);
+		::fcntl(gate.fd(), F_SETLEASE, F_UNLCK);
+		disk->abort(true);
+		ios.restart();
+		ios.poll();
+	});
+	// Keep the fence up until the write and both reads are queued.
+	disk->async_read(storage, {lt::piece_index_t{1}, 0, block}, [](lt::disk_buffer_holder b, lt::storage_error const& e) {
+		TEST_CHECK(b && !e);
+	});
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] {
+		auto const s = disk->get_disk_io_stats();
+		return std::any_of(s.devices.begin(), s.devices.end(), [](auto const& d) { return d.running.reads == 1; });
+	}));
+	disk->async_release_files(storage, [] {});
+	disk->async_write(storage, {piece, block, block}, data.data() + block, {}, [&](lt::storage_error const& e) {
+		TEST_CHECK(!e);
+		++done;
+	});
+	for (int const offset : {0, block / 2})
+	{
+		disk->async_read(storage, {piece, offset, block}, [&, offset](lt::disk_buffer_holder b, lt::storage_error const& e) {
+			TEST_CHECK(!e && b && std::memcmp(b.data(), data.data() + offset, block) == 0);
+			++done;
+		});
+	}
+	std::this_thread::sleep_for(10ms);
+	TEST_EQUAL(::fcntl(gate.fd(), F_SETLEASE, F_UNLCK), 0);
+	disk->submit_jobs();
+	// The second read now needs only half a block on the first disk. The
+	// cached disk must lose its queue entry before the first read finishes.
+	TEST_CHECK(wait_for_io(ios, [&] {
+		auto const s = disk->get_disk_io_stats();
+		return s.io_busy == 1 && s.queued_jobs == 1;
+	}));
+	auto const waiting = disk->get_disk_io_stats();
+	TEST_EQUAL(waiting.devices.size(), 2u);
+	TEST_EQUAL(waiting.pending_write_bytes, block);
+	for (auto const& d : waiting.devices)
+	{
+		bool const cached = d.pending_write_bytes != 0;
+		TEST_EQUAL(d.queued.reads, cached ? 0 : 1);
+		TEST_CHECK(cached ? d.oldest_queued_us == -1 : d.oldest_queued_us >= 9000);
+	}
+	TEST_EQUAL(::fcntl(first.fd(), F_SETLEASE, F_UNLCK), 0);
+	TEST_CHECK(wait_for_io(ios, [&] { return done >= 2; }));
+	disk->async_stop_torrent(storage, [&] { ++done; });
+	disk->submit_jobs();
+	TEST_CHECK(wait_for_io(ios, [&] { return done == 4; }));
+	for (auto const& d : disk->get_disk_io_stats().devices)
+	{
+		TEST_EQUAL(d.queued.reads, 0);
+		TEST_EQUAL(d.bytes_read, d.bytes_written ? 0 : 2 * block + block / 2);
+	}
+}
+
+enum class blocked_op { read, write, hash };
+
+static void test_blocked_device(lt::disk_io_constructor_type const& disk_io, blocked_op const op)
+{
+	bool const write = op == blocked_op::write;
+	bool const hash = op == blocked_op::hash;
 	std::string const first = lt::current_working_directory();
 	auto const other = create_second_volume_path(first);
 	if (other.empty()) return;
@@ -1372,12 +1866,13 @@ static void test_blocked_device(lt::disk_io_constructor_type const& disk_io, boo
 	bool fast_write = false;
 	bool seed_read = false;
 	bool stopped = false;
+	bool canceled = false;
 	lt::io_context ios;
 	lt::counters cnt;
 	lt::settings_pack sett = lt::default_settings();
 	sett.set_int(lt::settings_pack::aio_threads, 1);
-	sett.set_int(lt::settings_pack::hashing_threads, 0);
-	sett.set_int(lt::settings_pack::max_queued_disk_bytes, 2 * size);
+	sett.set_int(lt::settings_pack::hashing_threads, hash ? 1 : 0);
+	sett.set_int(lt::settings_pack::max_queued_disk_bytes, write ? size : 2 * size);
 	auto disk = disk_io(ios, sett, cnt);
 	lt::aux::vector<lt::download_priority_t, lt::file_index_t> const priorities;
 	lt::storage_params const params{fs, names, first, {}, lt::storage_mode_t::storage_mode_sparse,
@@ -1398,6 +1893,15 @@ static void test_blocked_device(lt::disk_io_constructor_type const& disk_io, boo
 			TEST_CHECK(!err);
 			slow_completed = true;
 		}, lt::disk_interface::flush_piece);
+	}
+	else if (hash)
+	{
+		disk->async_hash(storage, slow_piece, {}, lt::disk_interface::v1_hash,
+			[&](lt::piece_index_t, lt::sha1_hash const& result, lt::storage_error const& err) {
+				TEST_CHECK(!err);
+				TEST_CHECK(result == lt::hasher(slow_bytes.data(), size).final());
+				slow_completed = true;
+			});
 	}
 	else
 	{
@@ -1428,14 +1932,67 @@ static void test_blocked_device(lt::disk_io_constructor_type const& disk_io, boo
 	TEST_CHECK(wait_for_io(ios, [&] { return fast_read && fast_write && seed_read; }));
 	TEST_CHECK(!slow_completed);
 
+	bool const dedicated = hash && disk->get_disk_io_stats().backend != "POSIX";
+	if (dedicated)
+	{
+		// Stop cancels volatile reads still waiting behind the busy hash worker.
+		disk->async_hash(storage, fast_piece, {}, lt::disk_interface::v1_hash | lt::disk_interface::volatile_read,
+			[&](lt::piece_index_t, lt::sha1_hash const&, lt::storage_error const& e) {
+				TEST_CHECK(e.ec == boost::asio::error::operation_aborted);
+				canceled = true;
+			});
+		TEST_EQUAL(disk->get_disk_io_stats().queued_jobs, 1);
+	}
 	disk->async_stop_torrent(storage, [&] { stopped = true; });
 	disk->submit_jobs();
+	auto const blocked = disk->get_disk_io_stats();
+	TEST_EQUAL(blocked.io_busy, dedicated ? 0 : 1);
+	TEST_EQUAL(blocked.hash_busy, dedicated ? 1 : 0);
+	TEST_EQUAL(blocked.queued_jobs, 1);
+	TEST_EQUAL(blocked.pending_write_bytes, write ? size : 0);
+	TEST_EQUAL(blocked.write_limited, write);
+	TEST_EQUAL(blocked.devices.size(), 2u);
+	std::this_thread::sleep_for(10ms);
+	auto const later = disk->get_disk_io_stats();
+	TEST_EQUAL(later.total_queue_time_us, blocked.total_queue_time_us);
+	TEST_EQUAL(later.total_jobs_started, blocked.total_jobs_started);
+	for (std::size_t i = 0; i < blocked.devices.size(); ++i)
+	{
+		auto const& d = blocked.devices[i];
+		TEST_EQUAL(d.queued.other, 1);
+		TEST_CHECK(d.oldest_queued_us >= 0);
+		TEST_CHECK(later.devices[i].oldest_queued_us > d.oldest_queued_us);
+		if (d.id != layout.devices.front().identity) continue;
+		TEST_EQUAL(d.running.reads, !write && !hash ? 1 : 0);
+		TEST_EQUAL(d.running.hashes, hash ? 1 : 0);
+		TEST_EQUAL(d.running.writes, write ? 1 : 0);
+		TEST_EQUAL(d.write_limited, write);
+		TEST_EQUAL(d.oldest_running_kind, hash ? "hash" : !write ? "read"
+			: blocked.backend == "Pread/pwrite" ? "flush" : "write");
+		TEST_CHECK(d.oldest_running_us >= 0);
+		TEST_CHECK(later.devices[i].oldest_running_us > d.oldest_running_us);
+	}
 	TEST_EQUAL(::fcntl(lease.fd(), F_SETLEASE, F_UNLCK), 0);
-	TEST_CHECK(wait_for_io(ios, [&] { return stopped && slow_completed; }));
+	TEST_CHECK(wait_for_io(ios, [&] {
+		auto const s = disk->get_disk_io_stats();
+		return stopped && slow_completed && (!dedicated || canceled) && s.io_busy == 0 && s.hash_busy == 0;
+	}));
+	auto const released = disk->get_disk_io_stats();
+	TEST_EQUAL(released.pending_write_bytes, 0);
+	TEST_EQUAL(released.queued_jobs, 0);
+	TEST_CHECK(!released.write_limited);
+	TEST_CHECK(released.total_queue_time_us >= blocked.total_queue_time_us + 9000);
+	for (auto const& d : released.devices)
+	{
+		TEST_EQUAL(d.oldest_queued_us, -1);
+		TEST_EQUAL(d.oldest_running_us, -1);
+		TEST_CHECK(d.oldest_running_kind.empty());
+	}
 }
 
-TORRENT_TEST_DISK_IO(blocked_device_read) { test_blocked_device(disk_io, false); }
-TORRENT_TEST_DISK_IO(blocked_device_write) { test_blocked_device(disk_io, true); }
+TORRENT_TEST_DISK_IO(blocked_device_read) { test_blocked_device(disk_io, blocked_op::read); }
+TORRENT_TEST_DISK_IO(blocked_device_write) { test_blocked_device(disk_io, blocked_op::write); }
+TORRENT_TEST_DISK_IO(blocked_device_hash) { test_blocked_device(disk_io, blocked_op::hash); }
 #endif
 
 #if TORRENT_HAVE_MMAP || TORRENT_HAVE_MAP_VIEW_OF_FILE

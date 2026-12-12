@@ -23,6 +23,7 @@ see LICENSE file.
 #include <optional>
 
 #include "libtorrent/fwd.hpp"
+#include "libtorrent/aux_/disk_device_scheduler.hpp"
 #include "libtorrent/aux_/disk_job_fence.hpp"
 #include "libtorrent/storage_defs.hpp"
 #include "libtorrent/aux_/part_file.hpp"
@@ -39,7 +40,6 @@ see LICENSE file.
 
 namespace libtorrent::aux {
 
-	struct disk_device_layout;
 
 	struct session_settings;
 
@@ -107,6 +107,7 @@ namespace libtorrent::aux {
 		file_storage const& files() const { return m_files; }
 		filenames names() const;
 		disk_device_layout disk_devices(std::optional<file_index_t> file = {}) const;
+		std::shared_ptr<disk_device_scheduler::storage> device_map;
 
 		// returns whether a tick was already pending
 		bool set_need_tick() { return m_need_tick.exchange(true); }

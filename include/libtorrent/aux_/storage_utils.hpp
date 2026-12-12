@@ -32,6 +32,7 @@ see LICENSE file.
 namespace libtorrent::aux {
 
 	struct stat_cache;
+	struct disk_copy_stats;
 
 	// scratch space for copy_file(), reused across calls to avoid
 	// re-allocating (and, on POSIX, re-querying the filesystem block size
@@ -41,6 +42,7 @@ namespace libtorrent::aux {
 	struct TORRENT_EXTRA_EXPORT copy_file_buffer
 	{
 		std::vector<char> buffer;
+		disk_copy_stats* stats = nullptr;
 	};
 
 	// moves the files in file_storage f from ``save_path`` to
@@ -51,7 +53,7 @@ namespace libtorrent::aux {
 		, std::string save_path
 		, std::string const& destination_save_path
 		, std::function<void(std::string const&, lt::error_code&)> const& move_partfile
-		, move_flags_t flags, storage_error& ec);
+		, move_flags_t flags, storage_error& ec, disk_copy_stats* stats = nullptr);
 
 	// deletes the files on fs from save_path according to options. Options may
 	// opt to only delete the partfile
@@ -70,7 +72,7 @@ namespace libtorrent::aux {
 		file_index_t index,
 		std::string const& new_filename,
 		std::string const& save_path,
-		storage_error& ec);
+		storage_error& ec, disk_copy_stats* stats = nullptr);
 
 	TORRENT_EXTRA_EXPORT bool
 	verify_resume_data(add_torrent_params const& rd
@@ -115,8 +117,11 @@ namespace libtorrent::aux {
 	TORRENT_EXTRA_EXPORT bool target_traverses_symlink(string_view target, string_view link);
 #endif
 
+	void rename_with_progress(std::string const& from, std::string const& to,
+		error_code& ec, disk_copy_stats* stats);
+
 	TORRENT_EXTRA_EXPORT void move_file(
-		std::string const& f, std::string const& newf, storage_error& se);
+		std::string const& f, std::string const& newf, storage_error& se, disk_copy_stats* stats = nullptr);
 
 	TORRENT_EXTRA_EXPORT void copy_file(
 		std::string const& f, std::string const& newf, storage_error& se, copy_file_buffer& buf);

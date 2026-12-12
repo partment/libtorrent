@@ -39,7 +39,7 @@ namespace libtorrent { namespace aux {
 		, std::string save_path
 		, std::string const& destination_save_path
 		, std::function<void(std::string const&, error_code&)> const& move_partfile
-		, move_flags_t const flags, storage_error& ec)
+		, move_flags_t const flags, storage_error& ec, disk_copy_stats* const stats)
 	{
 		status_t ret{};
 		std::string const new_save_path = complete(destination_save_path);
@@ -118,6 +118,7 @@ namespace libtorrent { namespace aux {
 		// re-allocating the copy buffer (and re-querying the filesystem
 		// block size) for every file
 		copy_file_buffer copy_buf;
+		copy_buf.stats = stats;
 		for (auto const i : f.file_range())
 		{
 			// files moved out to absolute paths are not moved
@@ -138,7 +139,7 @@ namespace libtorrent { namespace aux {
 			// TODO: ideally, if we end up copying files because of a move across
 			// volumes, the source should not be deleted until they've all been
 			// copied. That would let us rollback with higher confidence.
-			move_file(old_path, new_path, ec);
+			move_file(old_path, new_path, ec, stats);
 
 			// if the source file doesn't exist. That's not a problem
 			// we just ignore that file
@@ -226,7 +227,7 @@ namespace libtorrent { namespace aux {
 
 				// ignore errors when rolling back
 				storage_error ignore;
-				move_file(new_path, old_path, ignore);
+				move_file(new_path, old_path, ignore, stats);
 			}
 
 			return { disk_status::fatal_disk_error, save_path };
@@ -352,7 +353,7 @@ namespace libtorrent { namespace aux {
 		file_index_t const index,
 		std::string const& new_filename,
 		std::string const& save_path,
-		storage_error& ec)
+		storage_error& ec, disk_copy_stats* const stats)
 	{
 		TORRENT_ASSERT(index >= file_index_t(0));
 		TORRENT_ASSERT(index < fs.end_file());
@@ -413,7 +414,7 @@ namespace libtorrent { namespace aux {
 			return;
 		}
 
-		rename(old_name, new_path, ec.ec);
+		rename_with_progress(old_name, new_path, ec.ec, stats);
 
 		// if old_name doesn't exist, that's not an error
 		// here. Once we start writing to the file, it will
@@ -454,6 +455,7 @@ namespace libtorrent { namespace aux {
 #endif
 			{
 				copy_file_buffer buf;
+				buf.stats = stats;
 				copy_file(old_name, new_path, ec, buf);
 			}
 			if (!ec)
@@ -864,7 +866,8 @@ std::int64_t get_filesize(stat_cache& stat, file_index_t const file_index
 #endif
 	}
 
-	void move_file(std::string const& inf, std::string const& newf, storage_error& se)
+	void move_file(std::string const& inf, std::string const& newf, storage_error& se
+		, disk_copy_stats* const stats)
 	{
 		se.ec.clear();
 
@@ -887,7 +890,7 @@ std::int64_t get_filesize(stat_cache& stat, file_index_t const file_index
 			}
 		}
 
-		rename(inf, newf, se.ec);
+		rename_with_progress(inf, newf, se.ec, stats);
 		if (se)
 			se.operation = operation_t::file_rename;
 	}
